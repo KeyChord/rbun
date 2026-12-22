@@ -214,6 +214,16 @@ both crates and the npm package, and attaches them to the `bun-embed-<sha>` rele
 needs no tokens: crates.io and npm trust that workflow in the `release` environment, which
 only `v*` tags may use. If a run fails halfway, run its failed jobs again.
 
+An owner of the npm package sets up npm's side with this command, which asks for a second
+factor:
+
+```sh
+npm trust github @keychord/rbun --repo KeyChord/rbun --file publish.yaml --env release --allow-publish
+```
+
+npm drops a new setting that has published nothing after two days, so run it when there is
+a version to publish. From the first one on, it stays.
+
 ## Compatibility with rquickjs
 
 The test suite in `crates/rbun/tests/` ports the applicable public-API tests from
