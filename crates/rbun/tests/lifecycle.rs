@@ -97,6 +97,7 @@ fn child_program_with_an_error() {
         let waited = tokio.block_on(async {
             let ctx = rbun::AsyncContext::full(&rbun::AsyncRuntime::new().unwrap()).await.unwrap();
             let waited = rbun::async_with!(ctx => |ctx| {
+                assert!(!ctx.is_program_over());
                 ctx.eval::<(), _>("setInterval(() => {}, 1000); setTimeout(() => { throw new Error('not handled') }, 1)").unwrap();
                 let timer: rbun::Promise = ctx.eval("new Promise((resolve) => setTimeout(resolve, 50, 'the host went on'))").unwrap();
                 timer.into_future::<String>().await.unwrap()
@@ -104,7 +105,10 @@ fn child_program_with_an_error() {
             tokio::time::timeout(Duration::from_secs(10), waited).await
         });
         println!("program: {}", waited.unwrap_or("the host waited forever".into()));
-        rt.with(|ctx| ctx.run_until_idle());
+        rt.with(|ctx| {
+            ctx.run_until_idle();
+            assert!(ctx.is_program_over());
+        });
         tokio.block_on(async { rbun::AsyncRuntime::new().unwrap().idle().await });
         assert!(!rt.is_job_pending());
         println!("program: idle");

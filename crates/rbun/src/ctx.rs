@@ -308,8 +308,12 @@ impl<'js> Ctx<'js> {
     }
 
     /// Whether an error that nothing handled has ended the program, whatever is left to
-    /// do. That is for a runtime with an [`entrypoint`](crate::RuntimeOptions::entrypoint).
-    fn is_program_over(&self) -> bool {
+    /// do. Under `bun run`, the process then exits with 1. A host that does not call
+    /// [`Runtime::finish_process`](crate::Runtime::finish_process) can do the same with
+    /// this; `process.exitCode` does not tell.
+    ///
+    /// Always `false` without an [`entrypoint`](crate::RuntimeOptions::entrypoint).
+    pub fn is_program_over(&self) -> bool {
         // SAFETY: the runtime's VM, on its thread.
         unsafe { ffi::bun_embed_vm_is_exiting(self.inner.vm) }
     }

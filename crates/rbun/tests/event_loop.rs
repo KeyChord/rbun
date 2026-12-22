@@ -265,6 +265,17 @@ fn a_busy_future_leaves_timers_their_turn() {
     });
 }
 
+/// Without a program, an error that nothing handles is reported and no more.
+#[test]
+fn an_unhandled_error_does_not_end_a_runtime_without_a_program() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.ran_after = false; setTimeout(() => { throw new Error('reported') }, 1); setTimeout(() => { ran_after = true }, 20)").unwrap();
+        ctx.run_until_idle();
+        assert!(ctx.globals().get::<_, bool>("ran_after").unwrap());
+        assert!(!ctx.is_program_over());
+    });
+}
+
 /// What the listeners of `unhandledRejection` leave behind at the end of a turn of the
 /// loop is work too: microtasks, and rejections in turn.
 #[test]
