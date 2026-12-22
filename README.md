@@ -199,6 +199,21 @@ If an upstream change moved one of the patch anchors the codemod fails loudly
 then regenerate. Commit the changed submodule gitlink along with the patch
 updates. See the [patching README](packages/dev/improve/rbun/configs/patching/README.md).
 
+### Publishing a version
+
+Set the new version in `crates/rbun/Cargo.toml` (twice: `rbun-macros` has the same
+one), `crates/rbun-macros/Cargo.toml`, `npm/rbun/package.json` and the READMEs, run
+`cargo check` to update `Cargo.lock`, and push that to `main` with a tag:
+
+```sh
+git tag v0.3.0 && git push origin main v0.3.0
+```
+
+The [`publish`](.github/workflows/publish.yaml) workflow then runs all tests, publishes
+both crates and the npm package, and attaches them to the `bun-embed-<sha>` release. It
+needs no tokens: crates.io and npm trust that workflow in the `release` environment, which
+only `v*` tags may use. If a run fails halfway, run its failed jobs again.
+
 ## Compatibility with rquickjs
 
 The test suite in `crates/rbun/tests/` ports the applicable public-API tests from
@@ -428,3 +443,5 @@ on how much of the library was in memory already.
 - `.github/workflows/build-bun-embed.yaml` — builds `libbun_embed.dylib` on
   macOS runners when Bun or the patches change, publishes it to the
   `bun-embed-<sha>` release, and runs all tests.
+- `.github/workflows/publish.yaml` — publishes the crates and the npm package
+  when a version tag is pushed.

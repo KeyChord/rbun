@@ -31,6 +31,6 @@ The package contains the dylib, its SHA-256 checksum, and Bun's license notices.
 The binary comes from the matching rbun GitHub release. npm installation
 requires no build tools or installation scripts.
 
-To publish from the repository, run `npm publish` in `npm/rbun`. The prepack step
+The repository's `publish` workflow builds and publishes the package. Its prepack step
 downloads the pinned GitHub release, verifies its checksum, architecture and
 minimum macOS version, and stages the package contents.
