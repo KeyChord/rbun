@@ -169,7 +169,7 @@ fn test() {
 #[test]
 fn static_callback() {
     test_with(|ctx| {
-        let f = Function::new(ctx.clone(), test).unwrap();
+        let f = Function::new(ctx, test).unwrap();
         f.set_name("test").unwrap();
         let eval: Function = ctx.eval("a => { a() }").unwrap();
         (f.clone(),).apply::<()>(&eval).unwrap();
@@ -191,7 +191,7 @@ fn const_callback() {
         #[allow(clippy::mutex_atomic)]
         let called = Arc::new(Mutex::new(false));
         let called_clone = called.clone();
-        let f = Function::new(ctx.clone(), move || {
+        let f = Function::new(ctx, move || {
             (*called_clone.lock().unwrap()) = true;
         })
         .unwrap();
@@ -216,7 +216,7 @@ fn mutable_callback() {
     test_with(|ctx| {
         let mut v = 0;
         let f = Function::new(
-            ctx.clone(),
+            ctx,
             MutFn::new(move || {
                 v += 1;
                 v
@@ -245,7 +245,7 @@ fn recursively_called_mutable_callback() {
     test_with(|ctx| {
         let mut v = 0;
         let f = Function::new(
-            ctx.clone(),
+            ctx,
             MutFn::new(move |ctx: rbun::Ctx| {
                 v += 1;
                 ctx.globals()
@@ -269,7 +269,7 @@ fn repeatedly_called_once_callback() {
     test_with(|ctx| {
         let mut v = 0;
         let f = Function::new(
-            ctx.clone(),
+            ctx,
             OnceFn::from(move || {
                 v += 1;
                 v
@@ -375,7 +375,7 @@ fn call_rust_fn_with_ctx_and_value() {
 #[test]
 fn call_rust_fn_with_this_and_args() {
     let res: f64 = test_with(|ctx| {
-        let func = Function::new(ctx.clone(), |this: This<Object>, a: f64, b: f64| {
+        let func = Function::new(ctx, |this: This<Object>, a: f64, b: f64| {
             let x: f64 = this.get("x").unwrap();
             let y: f64 = this.get("y").unwrap();
             this.set("r", a * x + b * y).unwrap();
@@ -397,7 +397,7 @@ fn call_rust_fn_with_this_and_args() {
 #[test]
 fn apply_rust_fn_with_this_and_args() {
     let res: f32 = test_with(|ctx| {
-        let func = Function::new(ctx.clone(), |this: This<Object>, x: f32, y: f32| {
+        let func = Function::new(ctx, |this: This<Object>, x: f32, y: f32| {
             let a: f32 = this.get("a").unwrap();
             let b: f32 = this.get("b").unwrap();
             a * x + b * y
@@ -418,7 +418,7 @@ fn apply_rust_fn_with_this_and_args() {
 #[test]
 fn bind_rust_fn_with_this_and_call_with_args() {
     let res: f32 = test_with(|ctx| {
-        let func = Function::new(ctx.clone(), |this: This<Object>, x: f32, y: f32| {
+        let func = Function::new(ctx, |this: This<Object>, x: f32, y: f32| {
             let a: f32 = this.get("a").unwrap();
             let b: f32 = this.get("b").unwrap();
             a * x + b * y
@@ -439,7 +439,7 @@ fn bind_rust_fn_with_this_and_call_with_args() {
 #[test]
 fn call_rust_fn_with_var_args() {
     let res: Vec<i8> = test_with(|ctx| {
-        let func = Function::new(ctx.clone(), |args: Rest<i8>| {
+        let func = Function::new(ctx, |args: Rest<i8>| {
             use std::iter::once;
             once(args.len() as i8).chain(args.iter().cloned()).collect::<Vec<_>>()
         })
@@ -462,7 +462,7 @@ fn call_rust_fn_with_var_args() {
 #[test]
 fn call_rust_fn_with_rest_args() {
     let res: Vec<i8> = test_with(|ctx| {
-        let func = Function::new(ctx.clone(), |arg1: i8, arg2: i8, args: Rest<i8>| {
+        let func = Function::new(ctx, |arg1: i8, arg2: i8, args: Rest<i8>| {
             use std::iter::once;
             once(arg1)
                 .chain(once(arg2))
@@ -510,4 +510,111 @@ fn js_fn_wrappers() {
         let n: u32 = ctx.eval("log(\"foo\") + log(\"bar\")").unwrap();
         assert_eq!(n, 3);
     });
+}
+
+// ─── rbun's own ───
+
+fn message(ctx: &rbun::Ctx, result: rbun::Result<Value>) -> StdString {
+    rbun::format_error(ctx, result.unwrap_err())
+}
+
+/// The number of arguments is checked before any of them is converted, and an
+/// argument that has the wrong type is named.
+#[test]
+fn errors_in_arguments() {
+    test_with(|ctx| {
+        let globals = ctx.globals();
+        globals.set("args_two", Function::new(ctx, |a: i32, b: rbun::Opt<StdString>| format!("{a}{:?}", b.0)).unwrap().with_name("two").unwrap()).unwrap();
+        assert_eq!(ctx.eval::<StdString, _>("args_two(1) + args_two(1, 'b') + args_two(1, undefined) + args_two(1, 'b', 3)").unwrap(), "1None1Some(\"b\")1None1Some(\"b\")");
+        let missing = message(&ctx, ctx.eval("args_two()"));
+        assert!(missing.contains("TypeError") && missing.contains("at least 1") && !missing.contains("184467"), "{missing}");
+        let wrong = message(&ctx, ctx.eval("args_two('text')"));
+        assert!(wrong.contains("TypeError") && wrong.contains("string"), "{wrong}");
+        // A class of error for each kind of failure.
+        assert!(ctx.eval::<bool, _>("try { args_two() } catch (error) { error instanceof TypeError }").unwrap());
+    })
+}
+
+/// A panic goes through the script to the Rust code that called it.
+#[test]
+fn a_panic_goes_through_script() {
+    test_with(|ctx| {
+        ctx.globals().set("panics", Func::from(|| -> i32 { panic!("through script") })).unwrap();
+        let run = |source: &'static str| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.eval::<Value, _>(source).map(drop)));
+            *result.unwrap_err().downcast::<&str>().unwrap()
+        };
+        assert_eq!(run("panics()"), "through script");
+        // Script cannot catch it and go on as if nothing happened.
+        assert_eq!(run("try { panics() } catch {}"), "through script");
+        assert_eq!(run("[1].map(() => panics())"), "through script");
+        assert_eq!(run("({ get a() { return panics() } }).a"), "through script");
+        assert_eq!(ctx.eval::<i32, _>("1 + 1").unwrap(), 2);
+    })
+}
+
+/// Functions made by Rust are collected with everything they hold.
+#[test]
+fn functions_are_collected() {
+    use std::rc::Rc;
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.with(|ctx| {
+            let shared = Rc::new(());
+            for _ in 0..500 {
+                let shared = shared.clone();
+                let function = Function::new(ctx, move || Rc::strong_count(&shared)).unwrap();
+                assert!(function.call::<_, usize>(()).unwrap() > 1);
+            }
+            for _ in 0..5 {
+                ctx.eval::<(), _>("for (let i = 0; i < 1e4; i++) ({ i })").unwrap();
+                ctx.run_gc();
+            }
+            // The collector is conservative: a few may still look referenced.
+            assert!(Rc::strong_count(&shared) < 20, "{} are left", Rc::strong_count(&shared) - 1);
+        })
+    })
+}
+
+#[test]
+fn this_is_what_script_passed() {
+    test_with(|ctx| {
+        ctx.globals().set("this_type", Func::from(|this: This<Value>| this.0.type_name())).unwrap();
+        assert_eq!(ctx.eval::<StdString, _>("[this_type(), this_type.call(null), this_type.call('text'), this_type.call(1), this_type.call({})].join()").unwrap(), "undefined,null,string,int,object");
+    })
+}
+
+#[test]
+fn functions_look_like_functions() {
+    test_with(|ctx| {
+        let function = Function::new(ctx, |_a: i32, _b: i32| ()).unwrap().with_name("named").unwrap();
+        ctx.globals().set("looks", function).unwrap();
+        assert_eq!(ctx.eval::<StdString, _>("[looks.name, looks.length, typeof looks, 'prototype' in looks, looks instanceof Function].join()").unwrap(), "named,2,function,false,true");
+        assert!(message(&ctx, ctx.eval("new looks()")).contains("TypeError"));
+        assert!(ctx.eval::<Function, _>("({})").is_err());
+    })
+}
+
+/// A function that calls itself without end is an error, not a crash.
+#[test]
+fn endless_recursion_through_rust() {
+    test_with(|ctx| {
+        ctx.globals().set("recurse", Func::from(|f: Function<'_>| -> rbun::Result<()> { f.call(()) })).unwrap();
+        let error = message(&ctx, ctx.eval("const again = () => recurse(again); again()"));
+        assert!(error.contains("RangeError"), "{error}");
+        assert_eq!(ctx.eval::<i32, _>("1 + 1").unwrap(), 2);
+    })
+}
+
+#[test]
+fn errors_keep_their_identity() {
+    test_with(|ctx| {
+        ctx.globals().set("fails", Func::from(|ctx: rbun::Ctx<'_>, f: Function<'_>| -> rbun::Result<()> { f.call::<_, ()>(()).catch(&ctx).map_err(|error| error.throw(&ctx)) })).unwrap();
+        assert!(ctx.eval::<bool, _>("const mine = new Error('mine'); try { fails(() => { throw mine }) } catch (error) { error === mine }").unwrap());
+        assert!(ctx.eval::<bool, _>("try { fails(() => { throw undefined }) } catch (error) { error === undefined }").unwrap());
+        // An error from Rust becomes one that script can catch.
+        ctx.globals().set("io_fails", Func::from(|| -> rbun::Result<()> { Err(Error::Io(std::io::Error::other("the disk is gone"))) })).unwrap();
+        let text: StdString = ctx.eval("try { io_fails() } catch (error) { String(error instanceof Error) + error.message }").unwrap();
+        assert!(text.starts_with("true") && text.contains("the disk is gone"), "{text}");
+    })
 }

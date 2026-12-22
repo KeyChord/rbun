@@ -1,170 +1,181 @@
 /**
- * Link `libbun_embed.dylib` — Bun as an embeddable shared library (Chord's
- * `rbun` experiment).
+ * Build `libbun_embed.dylib`: Bun as a shared library, for rbun.
  *
- * Reuses the exact object/archive list of the executable link edge that
- * `bun run build --profile=release` wrote into `build/release/build.ninja`
- * (so the C++ objects, Rust runtime, WebKit and every dependency
- * archive are byte-identical to the CLI build) and relinks them as a dylib:
+ *   bun scripts/embed-dylib.ts [--symbols] [any flag of scripts/build.ts]
  *
- *   - `-dynamiclib` + `@rpath` install name
- *   - executable-only flags dropped (`-stack_size`, order file, linker map,
- *     the NAPI/V8 `symbols.txt` export list)
- *   - the `libbun_runtime` archive force-loaded so `bun_embed_*` survive archive
- *     extraction (nothing in the C++ side references them)
- *   - every JavaScriptCore public C API symbol (`_JS*`, unmangled) pulled
- *     in with `-u` and exported, plus `_bun_embed_*` and `_napi_*`/`_node_*`
- *     from `src/symbols.txt` so `require("*.node")` keeps working
+ * It asks Bun's build for the link step of the release executable, builds the
+ * inputs of that step, and links them as a dylib. The executable itself, which
+ * would cost a second link-time optimization, is never made.
  *
- * Usage: bun scripts/embed-dylib.ts [--build-dir=build/release] [--out=libbun_embed.dylib]
+ * What differs from the link of the executable:
+ *
+ *   - `-dynamiclib` with an `@rpath` install name, and none of the flags that
+ *     only make sense for an executable.
+ *   - `libbun_runtime` is loaded whole, because nothing in Bun refers to the
+ *     `bun_embed_*` functions.
+ *   - The exports are `bun_embed_*`, JavaScriptCore's C API, and the N-API and
+ *     V8 symbols that native addons bind to. `operator new` and `delete` stay
+ *     private: a library must not replace the allocator of its host.
+ *   - `_mh_execute_header`, by which Bun finds the image that it is in, is the
+ *     header of the library.
+ *   - Local symbols are left out, a fifth of the file, unless `--symbols` is
+ *     given to profile or debug Bun itself.
  */
 
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-const repo = resolve(import.meta.dirname, "..");
+const REPO = resolve(import.meta.dirname, "..");
+const BUILD_DIR = join(REPO, "build/release");
+const EXECUTABLE = "bun-profile";
+const RUST_PLAN = "rust-target/plan.json";
+const OUTPUT = "libbun_embed.dylib";
 
-const args = new Map<string, string>();
-for (const arg of process.argv.slice(2)) {
-  const m = /^--([^=]+)=(.*)$/.exec(arg);
-  if (!m) throw new Error(`unknown argument ${arg}`);
-  args.set(m[1], m[2]);
+const forwarded = process.argv.slice(2).filter(arg => arg !== "--symbols");
+const keepSymbols = forwarded.length !== process.argv.length - 2;
+const build = [process.execPath, "scripts/build.ts", "--profile=release", "--canary=off", ...forwarded];
+
+function capture(command: string[]): string {
+  const result = Bun.spawnSync(command, { cwd: REPO, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  if (result.exitCode !== 0) {
+    throw new Error(`${command.slice(0, 3).join(" ")} … exited with ${result.exitCode}`);
+  }
+  return result.stdout.toString();
 }
-const buildDir = resolve(repo, args.get("build-dir") ?? "build/release");
-const outName = args.get("out") ?? "libbun_embed.dylib";
-const outPath = resolve(buildDir, outName);
 
-const ninja = await Bun.file(join(buildDir, "build.ninja")).text();
-
-// ─── Locate the executable link edge ───
-// `build <exe> | <map>: link a.o b.o $\n    c.o ... $\n    lib.a\n  ldflags = ...`
-// Ninja can wrap the output list and the rule name as well as the inputs.
-const lines = ninja.replace(/\$\r?\n[ \t]*/g, "").split(/\r?\n/);
-const start = lines.findIndex(l => /^build bun(-profile|-debug|-asan)?( \||:)/.test(l) && l.includes(": link "));
-if (start < 0) throw new Error("could not find the bun link edge in build.ninja");
-const edge = lines[start];
-let ldflags = "";
-for (let j = start + 1; j < lines.length && lines[j].startsWith("  "); j++) {
-  const m = /^  ldflags = (.*)$/.exec(lines[j]);
-  if (m) ldflags = m[1];
+function run(command: string[], cwd: string): void {
+  const result = Bun.spawnSync(command, { cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  if (result.exitCode !== 0) process.exit(result.exitCode || 1);
 }
-const inputsText = edge.slice(edge.indexOf(": link ") + ": link ".length);
-// Explicit inputs only (before implicit, order-only, or validation inputs).
-const inputs = inputsText
-  .split(/\s+/)
-  .filter(Boolean)
-  .filter((t, idx, arr) => {
-    const bar = arr.findIndex(x => x === "|" || x === "||" || x === "|@");
-    return bar < 0 || idx < bar;
-  })
-  .map(t => t.replace(/\$ /g, " "))
-  .map(t => (isAbsolute(t) ? t : resolve(buildDir, t)));
 
-const rustLib = inputs.find(p => /\/libbun_runtime(?:-[a-f0-9]+\.rlib|\.a)$/.test(p));
-if (!rustLib) throw new Error("libbun_runtime archive not among link inputs");
-const jscLib = inputs.find(p => p.endsWith("libJavaScriptCore.a"));
-if (!jscLib) throw new Error("libJavaScriptCore.a not among link inputs");
-const linkInputs = inputs.filter(p => p !== rustLib);
+/** The words of a command that Bun's build quoted for `sh`. */
+function shellWords(command: string): string[] {
+  const words = command.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g) ?? [];
+  return words.map(word =>
+    word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g, (_, single, double, escaped) =>
+      single ?? double?.replace(/\\(.)/g, "$1") ?? escaped,
+    ),
+  );
+}
 
-// ─── Flags ───
-const dropNext = new Set(["-exported_symbols_list"]);
-const keptFlags: string[] = [];
-const rawFlags = ldflags.split(/\s+/).filter(Boolean);
-for (let k = 0; k < rawFlags.length; k++) {
-  const f = rawFlags[k];
-  if (dropNext.has(f)) {
-    k++;
+// ─── The executable's link step ───
+
+/** The inputs of the executable's link step, as the graph has them now. */
+function linkInputs(): string[] {
+  const query = capture([...build, "-t", "query", EXECUTABLE]).split("\n");
+  const start = query.indexOf(`${EXECUTABLE}:`);
+  if (start < 0 || query[start + 1] !== "  input: link") {
+    throw new Error(`${EXECUTABLE} is not made by a link step any more:\n${query.slice(0, 20).join("\n")}`);
+  }
+  const inputs: string[] = [];
+  for (const line of query.slice(start + 2)) {
+    const input = /^ {4}(?!implicit |order-only |validation )(.+)$/.exec(line)?.[1];
+    if (input === undefined) break;
+    inputs.push(input);
+  }
+  return inputs;
+}
+
+// Configure first: a run that has to do it prints its progress before the answer.
+run([...build, "--configure-only"], REPO);
+
+let inputs = linkInputs();
+// Until Bun's build has planned the Rust crates, the plan stands in for them.
+if (inputs.includes(RUST_PLAN)) {
+  run([...build, `--target=${RUST_PLAN}`], REPO);
+  run([...build, "--configure-only"], REPO);
+  inputs = linkInputs();
+}
+const input = (pattern: RegExp) => {
+  const found = inputs.find(path => pattern.test(path));
+  if (found === undefined) throw new Error(`no input of the link step matches ${pattern}`);
+  return found;
+};
+const runtimeLib = input(/\/libbun_runtime-[a-f0-9]+\.rlib$/);
+const jscLib = resolve(BUILD_DIR, input(/\/libJavaScriptCore\.a$/));
+
+const [cxx, ...linkWords] = shellWords(capture([...build, "-t", "commands", EXECUTABLE]));
+const linkFlags: string[] = [];
+for (let i = 0; i < linkWords.length; i++) {
+  const word = linkWords[i]!;
+  // The output is last. What follows it works on the executable.
+  if (word === "-o") break;
+  if (word.startsWith("@")) continue;
+  if (word === "-exported_symbols_list") {
+    i++;
     continue;
   }
-  if (/^-Wl,-(stack_size|order_file|map),/.test(f)) continue;
-  keptFlags.push(f);
+  if (/^-Wl,-(?:stack_size|order_file|map|object_path_lto|exported_symbol),/.test(word)) continue;
+  linkFlags.push(word);
 }
 
-const cxxMatch = /clang\+\+/.test(ninja) ? /(\S*clang\+\+)/.exec(ninja)?.[1] : undefined;
-const cxx = process.env.CXX ?? cxxMatch ?? "clang++";
+// ─── Its inputs ───
 
-// ─── Exported symbols ───
-// Use the matching LLVM tools to read WebKit's LTO bitcode.
-const llvmNm = join(dirname(cxx), "llvm-nm");
-const nmCommand = process.env.NM ?? ((await Bun.file(llvmNm).exists()) ? llvmNm : "nm");
-const nm = Bun.spawnSync([nmCommand, "-gU", jscLib], {
+// What is outside the build directory was downloaded when it was configured.
+const targets = inputs.filter(path => !path.startsWith("../") && !path.startsWith("/"));
+run([...build, ...targets.map(path => `--target=${path}`)], REPO);
+
+// ─── Exports ───
+
+// The matching LLVM tool, because the archive holds LTO bitcode.
+const nm = Bun.spawnSync([join(dirname(cxx!), "llvm-nm"), "-gU", jscLib], {
   stdin: "ignore",
   stdout: "pipe",
   stderr: "pipe",
   maxBuffer: 1 << 28,
 });
-if (nm.exitCode !== 0) throw new Error(`nm failed: ${nm.stderr.toString()}`);
-const jscApi = new Set<string>();
-for (const line of nm.stdout.toString().split("\n")) {
-  // LLVM bitcode symbols have no address and llvm-nm prints dashes instead.
-  const m = /^(?:[0-9a-f]+|-+) T (_JS[A-Z][A-Za-z0-9]*)$/.exec(line);
-  if (m) jscApi.add(m[1]);
-}
-if (jscApi.size === 0) throw new Error("no JavaScriptCore C API symbols found in libJavaScriptCore.a");
-const embedSyms = [
-  "_bun_embed_run_internal_process_mode",
-  "_bun_embed_init",
-  "_bun_embed_vm_create",
-  "_bun_embed_test_vm_create",
-  "_bun_embed_test_run_file",
-  "_bun_embed_vm_global_object",
-  "_bun_embed_vm_configure_entrypoint",
-  "_bun_embed_vm_run_eval",
-  "_bun_embed_vm_tick",
-  "_bun_embed_vm_drain_microtasks",
-  "_bun_embed_vm_is_event_loop_alive",
-  "_bun_embed_vm_auto_tick_active",
-  "_bun_embed_vm_run_until_idle",
-  "_bun_embed_vm_finish_process",
-  "_bun_embed_vm_wait_for_promise",
-  "_bun_embed_promise_status",
-  "_bun_embed_promise_result",
-  "_bun_embed_promise_set_handled",
-  "_bun_embed_vm_garbage_collect",
-  "_bun_embed_vm_wakeup",
-  "_bun_embed_vm_delete_module_registry_entry",
-  "_bun_embed_vm_set_import_meta_callback",
-  "_bun_embed_last_error",
-];
-const napiSyms = (await Bun.file(join(repo, "src/symbols.txt")).text())
+if (nm.exitCode !== 0) throw new Error(`llvm-nm failed: ${nm.stderr.toString()}`);
+// Bitcode symbols have no address, so llvm-nm prints dashes.
+const jscApi = [...new Set(nm.stdout.toString().match(/(?<= T )_JS[A-Z][A-Za-z0-9]*$/gm))].sort();
+if (jscApi.length === 0) throw new Error("found no JavaScriptCore C API in libJavaScriptCore.a");
+
+const addonApi = (await Bun.file(join(REPO, "src/symbols.txt")).text())
   .split("\n")
-  .map(s => s.trim())
-  .filter(s => s && !s.startsWith("#") && s !== "__mh_execute_header");
-const exports = [...embedSyms, ...[...jscApi].sort(), ...napiSyms];
-const exportsFile = join(buildDir, "embed-exports.txt");
-await Bun.write(exportsFile, exports.join("\n") + "\n");
+  .map(line => line.trim())
+  .filter(line => line !== "" && !line.startsWith("#") && line !== "__mh_execute_header");
+
+// By name rather than `_bun_embed_*`, so that the link fails if one is missing.
+const embedApi: string[] = [];
+for (const [path, declaration] of [
+  ["src/runtime/embed.rs", /^#\[unsafe\(no_mangle\)\]\n[^{]*?\bfn (bun_embed_\w+)/gm],
+  ["src/jsc/bindings/RbunEmbed.cpp", /^RBUN_EXPORT .*?\b(bun_embed_\w+)\(/gm],
+] as const) {
+  const names = Array.from((await Bun.file(join(REPO, path)).text()).matchAll(declaration), match => `_${match[1]}`);
+  if (names.length === 0) throw new Error(`found no functions to export in ${path}`);
+  embedApi.push(...names);
+}
+
+const exportsFile = join(BUILD_DIR, "embed-exports.txt");
+await Bun.write(exportsFile, [...embedApi, ...jscApi, ...addonApi].join("\n") + "\n");
 
 // ─── Link ───
-const rsp = join(buildDir, `${outName}.rsp`);
-await Bun.write(rsp, linkInputs.join("\n") + "\n");
 
-const cmd = [
-  cxx,
-  `@${rsp}`,
-  "-Wl,-force_load",
-  rustLib,
-  ...keptFlags,
-  "-dynamiclib",
-  "-install_name",
-  `@rpath/${outName}`,
-  "-exported_symbols_list",
-  exportsFile,
-  // Pull the JSC C API objects out of libJavaScriptCore.a even though
-  // nothing in bun references them.
-  ...[...jscApi].flatMap(s => [`-Wl,-u,${s}`]),
-  "-o",
-  outPath,
-];
-console.log(`[embed-dylib] linking ${outPath} (${linkInputs.length} inputs, ${exports.length} exports)`);
-const t0 = performance.now();
-const res = Bun.spawnSync(cmd, {
-  stdin: "inherit",
-  stdout: "inherit",
-  stderr: "inherit",
-  cwd: dirname(outPath),
-});
-if (res.exitCode !== 0) {
-  console.error(`[embed-dylib] link failed (status ${res.exitCode})`);
-  process.exit(res.exitCode || 1);
-}
-console.log(`[embed-dylib] done in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
-if (!(await Bun.file(outPath).exists())) process.exit(1);
+const inputsFile = `${OUTPUT}.rsp`;
+await Bun.write(
+  join(BUILD_DIR, inputsFile),
+  inputs.filter(path => path !== runtimeLib).map(path => `"${path}"\n`).join(""),
+);
+
+const started = performance.now();
+console.log(`[embed-dylib] linking ${OUTPUT} from ${inputs.length} inputs`);
+run(
+  [
+    cxx!,
+    `@${inputsFile}`,
+    `-Wl,-force_load,${runtimeLib}`,
+    ...linkFlags,
+    ...(keepSymbols ? [] : ["-Wl,-x", "-Wl,-S"]),
+    "-dynamiclib",
+    "-Wl,-alias,__mh_dylib_header,__mh_execute_header",
+    "-install_name",
+    `@rpath/${OUTPUT}`,
+    "-exported_symbols_list",
+    exportsFile,
+    // Bun itself uses little of the C API, and an archive only gives what is asked for.
+    ...jscApi.map(symbol => `-Wl,-u,${symbol}`),
+    "-o",
+    OUTPUT,
+  ],
+  BUILD_DIR,
+);
+const size = (Bun.file(join(BUILD_DIR, OUTPUT)).size / 1e6).toFixed(1);
+console.log(`[embed-dylib] ${OUTPUT}: ${size} MB in ${((performance.now() - started) / 1000).toFixed(0)}s`);

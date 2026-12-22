@@ -1,26 +1,29 @@
-//! JavaScript values: [`Value`] and its typed views [`Object`], [`Function`],
-//! [`Constructor`], [`Array`], [`Promise`], [`String`], [`Symbol`], [`BigInt`].
+//! JavaScript values: [`Value`], and a type for each kind of value that has
+//! something of its own to offer.
 //!
-//! Every value holds a GC protection for as long as it lives, so values can be
-//! stored anywhere on the Rust side (boxed futures, thread-locals, …) without
-//! JSC's conservative stack scan having to see them.
+//! A value stays alive for as long as Rust holds it, wherever that is: in a boxed
+//! future, a `Vec` or a thread-local. See `heap.rs` for how, and
+//! [`Trace`](crate::class::Trace) for values that a class instance holds.
 
-use core::ffi::c_uint;
 use core::fmt;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ops::Deref;
 
-use crate::atom::{Atom, FromAtom, IntoAtom};
-use crate::error::{Error, Exception, Result};
-use crate::ffi;
-use crate::runtime::Ctx;
-use crate::string::JsString;
+use smallvec::SmallVec;
 
-pub use crate::object::{Accessor, AsProperty, Filter, ObjectIter, Property};
+use crate::async_rt::PromiseFuture;
+use crate::ctx::Ctx;
+use crate::error::{Error, Result};
+use crate::ffi::{self, RawValue, kind};
+use crate::heap::{Handle, encoding};
 
-/// The type of a value, following `rquickjs::Type`.
+pub use crate::error::Exception;
+pub use crate::object::{Accessor, AsProperty, Filter, Object, ObjectIter, ObjectKeysIter, Property};
+
+/// The type of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
-    Uninitialized,
     Undefined,
     Null,
     Bool,
@@ -28,21 +31,18 @@ pub enum Type {
     Float,
     String,
     Symbol,
+    BigInt,
     Array,
     Constructor,
     Function,
     Promise,
     Exception,
     Object,
-    Module,
-    BigInt,
-    Unknown,
 }
 
 impl Type {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Type::Uninitialized => "uninitialized",
             Type::Undefined => "undefined",
             Type::Null => "null",
             Type::Bool => "bool",
@@ -50,34 +50,32 @@ impl Type {
             Type::Float => "float",
             Type::String => "string",
             Type::Symbol => "symbol",
+            Type::BigInt => "big_int",
             Type::Array => "array",
             Type::Constructor => "constructor",
             Type::Function => "function",
             Type::Promise => "promise",
             Type::Exception => "exception",
             Type::Object => "object",
-            Type::Module => "module",
-            Type::BigInt => "big_int",
-            Type::Unknown => "unknown",
         }
     }
 
-    /// Whether a value of type `self` can be treated as `other`
-    /// (`Array` is an `Object`, `Int` is a `Float`, …).
-    pub fn interpretable_as(self, other: Type) -> bool {
-        if self == other {
-            return true;
-        }
+    /// Whether a value of this type is also one of type `other`: an array is an
+    /// object, and an int is a float.
+    pub const fn interpretable_as(self, other: Type) -> bool {
         match other {
-            Type::Object => matches!(self, Type::Array | Type::Constructor | Type::Function | Type::Promise | Type::Exception | Type::Object),
-            Type::Function => matches!(self, Type::Constructor),
-            Type::Float => matches!(self, Type::Int),
-            _ => false,
+            Type::Object => self.is_object(),
+            Type::Function => matches!(self, Type::Function | Type::Constructor),
+            Type::Float => matches!(self, Type::Float | Type::Int),
+            _ => self as u8 == other as u8,
         }
     }
 
-    pub fn is_object(self) -> bool {
-        self.interpretable_as(Type::Object)
+    pub const fn is_object(self) -> bool {
+        matches!(
+            self,
+            Type::Array | Type::Constructor | Type::Function | Type::Promise | Type::Exception | Type::Object
+        )
     }
 }
 
@@ -87,193 +85,113 @@ impl fmt::Display for Type {
     }
 }
 
-/// JavaScriptCore's 64-bit NaN-boxing (see `JSCJSValue.h`; Bun's
-/// `JSValue.rs` uses the same constants): immediates (numbers, booleans,
-/// `undefined`, `null`) are encoded in the bits themselves and need no GC
-/// protection; everything else is a cell pointer.
-mod encoding {
-    pub const NUMBER_TAG: usize = 0xfffe_0000_0000_0000;
-    pub const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0002;
-    pub const DOUBLE_ENCODE_OFFSET: usize = 1usize << 49;
-    pub const UNDEFINED: usize = 0xa;
-    pub const NULL: usize = 0x2;
-    pub const TRUE: usize = 0x7;
-    pub const FALSE: usize = 0x6;
+// ─── Value ───────────────────────────────────────────────────────────────
 
-    #[inline]
-    pub fn is_cell(bits: usize) -> bool {
-        bits != 0 && (bits & NOT_CELL_MASK) == 0
-    }
-    #[inline]
-    pub fn is_int32(bits: usize) -> bool {
-        (bits & NUMBER_TAG) == NUMBER_TAG
-    }
-    #[inline]
-    pub fn is_number(bits: usize) -> bool {
-        (bits & NUMBER_TAG) != 0
-    }
-    #[inline]
-    pub fn as_number(bits: usize) -> f64 {
-        if is_int32(bits) {
-            (bits as u32 as i32) as f64
-        } else {
-            f64::from_bits((bits.wrapping_sub(DOUBLE_ENCODE_OFFSET)) as u64)
-        }
-    }
-    #[inline]
-    pub fn encode_number(n: f64) -> usize {
-        let as_i32 = n as i32;
-        if as_i32 as f64 == n && !(n == 0.0 && n.is_sign_negative()) {
-            NUMBER_TAG | (as_i32 as u32 as usize)
-        } else {
-            let n = if n.is_nan() { f64::NAN } else { n };
-            (n.to_bits() as usize).wrapping_add(DOUBLE_ENCODE_OFFSET)
-        }
-    }
-}
-
+/// Any JavaScript value.
 pub struct Value<'js> {
     pub(crate) ctx: Ctx<'js>,
-    pub(crate) raw: ffi::JSValueRef,
+    pub(crate) handle: Handle,
 }
 
 impl<'js> Value<'js> {
-    /// Wrap a raw value, taking a GC protection on it.
-    pub unsafe fn from_raw(ctx: Ctx<'js>, raw: ffi::JSValueRef) -> Self {
-        let raw = if raw.is_null() {
-            // SAFETY: valid context.
-            unsafe { ffi::JSValueMakeUndefined(ctx.raw()) }
-        } else {
-            raw
-        };
-        if encoding::is_cell(raw as usize) {
-            // SAFETY: `raw` is a live cell on the current (locked) context.
-            unsafe { ffi::JSValueProtect(ctx.raw(), raw) };
-        }
-        Value { ctx, raw }
+    /// Hold a value from the [`ffi`] functions. Zero, which stands for
+    /// no value there, becomes `undefined`.
+    ///
+    /// # Safety
+    /// `raw` is a live value of the runtime of `ctx`, or zero.
+    #[inline]
+    pub unsafe fn from_raw(ctx: Ctx<'js>, raw: RawValue) -> Self {
+        Value { ctx, handle: ctx.inner.heap.root(raw) }
+    }
+
+    /// The bits of the value. They stay valid for as long as something keeps the
+    /// value alive, such as `self`.
+    #[inline]
+    pub fn raw(&self) -> RawValue {
+        self.handle.raw()
+    }
+
+    /// Keep the value alive without a `Value`. The handle has to be released.
+    #[inline]
+    pub(crate) fn into_handle(self) -> Handle {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped, so the handle moves out of it.
+        unsafe { core::ptr::read(&this.handle) }
+    }
+
+    #[inline]
+    const fn immediate(ctx: Ctx<'js>, bits: RawValue) -> Self {
+        Value { ctx, handle: Handle::immediate(bits) }
+    }
+
+    pub fn new_undefined(ctx: Ctx<'js>) -> Self {
+        Value::immediate(ctx, encoding::UNDEFINED)
+    }
+
+    pub fn new_null(ctx: Ctx<'js>) -> Self {
+        Value::immediate(ctx, encoding::NULL)
+    }
+
+    pub fn new_bool(ctx: Ctx<'js>, value: bool) -> Self {
+        Value::immediate(ctx, if value { encoding::TRUE } else { encoding::FALSE })
+    }
+
+    pub fn new_int(ctx: Ctx<'js>, value: i32) -> Self {
+        Value::immediate(ctx, encoding::encode_int32(value))
+    }
+
+    pub fn new_number(ctx: Ctx<'js>, value: f64) -> Self {
+        Value::immediate(ctx, encoding::encode_number(value))
+    }
+
+    pub fn new_big_int(ctx: Ctx<'js>, value: i64) -> Result<Self> {
+        BigInt::from_i64(ctx, value).map(BigInt::into_value)
     }
 
     pub fn ctx(&self) -> &Ctx<'js> {
         &self.ctx
     }
 
-    /// The raw `JSValueRef`, valid while this (or another) protection lives.
-    pub fn as_raw(&self) -> ffi::JSValueRef {
-        self.raw
-    }
+    // ─── Kinds ───
 
-    /// The raw bits (`bun_jsc::JSValue` encoding).
-    pub fn encoded(&self) -> usize {
-        self.raw as usize
-    }
-
-    pub fn new_undefined(ctx: Ctx<'js>) -> Self {
-        Value { ctx, raw: encoding::UNDEFINED as ffi::JSValueRef }
-    }
-
-    pub fn new_null(ctx: Ctx<'js>) -> Self {
-        Value { ctx, raw: encoding::NULL as ffi::JSValueRef }
-    }
-
-    /// Alias of [`new_undefined`](Self::new_undefined) (QuickJS' uninitialized
-    /// value has no JSC counterpart).
-    pub fn new_uninitialized(ctx: Ctx<'js>) -> Self {
-        Value::new_undefined(ctx)
-    }
-
-    pub fn new_bool(ctx: Ctx<'js>, value: bool) -> Self {
-        Value { ctx, raw: (if value { encoding::TRUE } else { encoding::FALSE }) as ffi::JSValueRef }
-    }
-
-    pub fn new_int(ctx: Ctx<'js>, value: i32) -> Self {
-        Value::new_number(ctx, value as f64)
-    }
-
-    pub fn new_float(ctx: Ctx<'js>, value: f64) -> Self {
-        Value::new_number(ctx, value)
-    }
-
-    pub fn new_number(ctx: Ctx<'js>, value: f64) -> Self {
-        Value { ctx, raw: encoding::encode_number(value) as ffi::JSValueRef }
-    }
-
-    pub fn new_big_int(ctx: Ctx<'js>, value: i64) -> Self {
-        BigInt::from_i64(ctx, value).map(BigInt::into_value).unwrap_or_else(|_| Value::new_undefined(ctx))
-    }
-
-    pub fn from_string(string: String<'js>) -> Self {
-        string.into_value()
-    }
-
-    pub fn from_object(object: Object<'js>) -> Self {
-        object.into_value()
-    }
-
-    pub fn from_function(function: Function<'js>) -> Self {
-        function.into_value()
-    }
-
-    pub fn from_array(array: Array<'js>) -> Self {
-        array.into_value()
-    }
-
-    pub fn from_symbol(symbol: Symbol<'js>) -> Self {
-        symbol.into_value()
-    }
-
-    pub fn from_big_int(big_int: BigInt<'js>) -> Self {
-        big_int.into_value()
-    }
-
-    pub fn from_exception(exception: Exception<'js>) -> Self {
-        exception.into_value()
-    }
-
-    pub fn from_promise(promise: Promise<'js>) -> Self {
-        promise.into_value()
-    }
-
-    fn raw_type(&self) -> ffi::JSType {
-        let bits = self.raw as usize;
-        if encoding::is_number(bits) {
-            return ffi::kJSTypeNumber;
+    /// The bits of [`ffi::kind`] for a cell, and none for any other value.
+    #[inline]
+    fn kind(&self) -> u32 {
+        let raw = self.raw();
+        if !encoding::is_cell(raw) {
+            return 0;
         }
-        match bits {
-            encoding::UNDEFINED => return ffi::kJSTypeUndefined,
-            encoding::NULL => return ffi::kJSTypeNull,
-            encoding::TRUE | encoding::FALSE => return ffi::kJSTypeBoolean,
-            _ => {}
-        }
-        // SAFETY: live value.
-        unsafe { ffi::JSValueGetType(self.ctx.raw(), self.raw) }
+        // SAFETY: a live context and value.
+        unsafe { ffi::bun_embed_classify(self.ctx.global(), raw) }
     }
 
     pub fn type_of(&self) -> Type {
-        match self.raw_type() {
-            ffi::kJSTypeUndefined => Type::Undefined,
-            ffi::kJSTypeNull => Type::Null,
-            ffi::kJSTypeBoolean => Type::Bool,
-            ffi::kJSTypeNumber => {
-                if encoding::is_int32(self.raw as usize) { Type::Int } else { Type::Float }
-            }
-            ffi::kJSTypeString => Type::String,
-            ffi::kJSTypeSymbol => Type::Symbol,
-            ffi::kJSTypeBigInt => Type::BigInt,
-            ffi::kJSTypeObject => {
-                if self.is_array() {
-                    Type::Array
-                } else if self.is_function() {
-                    if self.is_constructor() { Type::Constructor } else { Type::Function }
-                } else if self.is_promise() {
-                    Type::Promise
-                } else if self.is_error() {
-                    Type::Exception
-                } else {
-                    Type::Object
-                }
-            }
-            _ => Type::Unknown,
+        let raw = self.raw();
+        if encoding::is_int32(raw) {
+            return Type::Int;
         }
+        if encoding::is_number(raw) {
+            return Type::Float;
+        }
+        match raw {
+            encoding::UNDEFINED => return Type::Undefined,
+            encoding::NULL => return Type::Null,
+            encoding::TRUE | encoding::FALSE => return Type::Bool,
+            _ => {}
+        }
+        let kind = self.kind();
+        // The more specific ones first.
+        const TYPES: &[(u32, Type)] = &[
+            (kind::STRING, Type::String),
+            (kind::SYMBOL, Type::Symbol),
+            (kind::BIG_INT, Type::BigInt),
+            (kind::CONSTRUCTOR, Type::Constructor),
+            (kind::CALLABLE, Type::Function),
+            (kind::ARRAY, Type::Array),
+            (kind::PROMISE, Type::Promise),
+            (kind::ERROR, Type::Exception),
+        ];
+        TYPES.iter().find(|(bit, _)| kind & bit != 0).map_or(Type::Object, |&(_, ty)| ty)
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -281,84 +199,34 @@ impl<'js> Value<'js> {
     }
 
     pub fn is_undefined(&self) -> bool {
-        self.raw as usize == encoding::UNDEFINED
-    }
-    pub fn is_uninitialized(&self) -> bool {
-        false
+        self.raw() == encoding::UNDEFINED
     }
     pub fn is_null(&self) -> bool {
-        self.raw as usize == encoding::NULL
+        self.raw() == encoding::NULL
     }
     pub fn is_undefined_or_null(&self) -> bool {
-        (self.raw as usize | 0x8) == 0xa
+        matches!(self.raw(), encoding::UNDEFINED | encoding::NULL)
     }
     pub fn is_bool(&self) -> bool {
-        matches!(self.raw as usize, encoding::TRUE | encoding::FALSE)
+        self.as_bool().is_some()
     }
     pub fn is_number(&self) -> bool {
-        encoding::is_number(self.raw as usize)
+        encoding::is_number(self.raw())
     }
+    /// Whether this is a number that JavaScriptCore stores as a 32-bit integer.
+    /// [`as_int`](Self::as_int) also takes others with the value of one.
     pub fn is_int(&self) -> bool {
-        encoding::is_int32(self.raw as usize)
+        encoding::is_int32(self.raw())
     }
     pub fn is_float(&self) -> bool {
         self.is_number() && !self.is_int()
     }
-    pub fn is_string(&self) -> bool {
-        self.raw_type() == ffi::kJSTypeString
-    }
-    pub fn is_symbol(&self) -> bool {
-        self.raw_type() == ffi::kJSTypeSymbol
-    }
-    pub fn is_big_int(&self) -> bool {
-        self.raw_type() == ffi::kJSTypeBigInt
-    }
-    pub fn is_object(&self) -> bool {
-        self.raw_type() == ffi::kJSTypeObject
-    }
-    pub fn is_module(&self) -> bool {
-        false
-    }
-    pub fn is_function(&self) -> bool {
-        // SAFETY: live value; object check first.
-        self.is_object() && unsafe { ffi::JSObjectIsFunction(self.ctx.raw(), self.raw as ffi::JSObjectRef) }
-    }
-    pub fn is_constructor(&self) -> bool {
-        // SAFETY: live value; object check first.
-        self.is_object() && unsafe { ffi::JSObjectIsConstructor(self.ctx.raw(), self.raw as ffi::JSObjectRef) }
-    }
-    pub fn is_array(&self) -> bool {
-        // SAFETY: live value.
-        unsafe { ffi::JSValueIsArray(self.ctx.raw(), self.raw) }
-    }
-    pub fn is_promise(&self) -> bool {
-        // SAFETY: bun's probe only inspects the cell tag of an object.
-        self.is_object() && unsafe { ffi::bun_embed_promise_status(self.encoded()) } >= 0
-    }
     pub fn is_date(&self) -> bool {
-        // SAFETY: live value.
-        unsafe { ffi::JSValueIsDate(self.ctx.raw(), self.raw) }
-    }
-    pub fn is_error(&self) -> bool {
-        if !self.is_object() {
-            return false;
-        }
-        let Ok(error_ctor) = self.ctx.globals().get::<_, Value<'js>>("Error") else {
-            return false;
-        };
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live values.
-        let result = unsafe {
-            ffi::JSValueIsInstanceOfConstructor(self.ctx.raw(), self.raw, error_ctor.raw as ffi::JSObjectRef, &mut exception)
-        };
-        result && exception.is_null()
-    }
-    pub fn is_exception(&self) -> bool {
-        self.is_error()
+        self.kind() & kind::DATE != 0
     }
 
     pub fn as_bool(&self) -> Option<bool> {
-        match self.raw as usize {
+        match self.raw() {
             encoding::TRUE => Some(true),
             encoding::FALSE => Some(false),
             _ => None,
@@ -366,181 +234,85 @@ impl<'js> Value<'js> {
     }
 
     pub fn as_number(&self) -> Option<f64> {
-        let bits = self.raw as usize;
-        encoding::is_number(bits).then(|| encoding::as_number(bits))
+        let raw = self.raw();
+        encoding::is_number(raw).then(|| encoding::number(raw))
     }
 
+    /// A number that is a 32-bit integer.
     pub fn as_int(&self) -> Option<i32> {
-        let bits = self.raw as usize;
-        if encoding::is_int32(bits) {
-            return Some(bits as u32 as i32);
-        }
-        self.as_number().filter(|n| n.fract() == 0.0 && n.abs() <= i32::MAX as f64).map(|n| n as i32)
+        let number = self.as_number()?;
+        let int = number as i32;
+        (f64::from(int) == number).then_some(int)
     }
 
-    pub fn as_float(&self) -> Option<f64> {
-        self.as_number()
-    }
+    // ─── Conversions ───
 
-    pub fn as_string(&self) -> Option<&String<'js>> {
-        // SAFETY: `String` is `repr(transparent)` over `Value`.
-        self.is_string().then(|| unsafe { &*(self as *const Value<'js> as *const String<'js>) })
-    }
-
-    pub fn as_symbol(&self) -> Option<&Symbol<'js>> {
-        // SAFETY: `Symbol` is `repr(transparent)` over `Value`.
-        self.is_symbol().then(|| unsafe { &*(self as *const Value<'js> as *const Symbol<'js>) })
-    }
-
-    pub fn as_big_int(&self) -> Option<&BigInt<'js>> {
-        // SAFETY: `BigInt` is `repr(transparent)` over `Value`.
-        self.is_big_int().then(|| unsafe { &*(self as *const Value<'js> as *const BigInt<'js>) })
-    }
-
-    pub fn as_object(&self) -> Option<&Object<'js>> {
-        // SAFETY: `Object` is `repr(transparent)` over `Value`.
-        self.is_object().then(|| unsafe { &*(self as *const Value<'js> as *const Object<'js>) })
-    }
-
-    pub fn as_function(&self) -> Option<&Function<'js>> {
-        // SAFETY: `Function` is `repr(transparent)` over `Value`.
-        self.is_function().then(|| unsafe { &*(self as *const Value<'js> as *const Function<'js>) })
-    }
-
-    pub fn as_constructor(&self) -> Option<&Constructor<'js>> {
-        // SAFETY: `Constructor` is `repr(transparent)` over `Value`.
-        self.is_constructor().then(|| unsafe { &*(self as *const Value<'js> as *const Constructor<'js>) })
-    }
-
-    pub fn as_array(&self) -> Option<&Array<'js>> {
-        // SAFETY: `Array` is `repr(transparent)` over `Value`.
-        self.is_array().then(|| unsafe { &*(self as *const Value<'js> as *const Array<'js>) })
-    }
-
-    pub fn as_promise(&self) -> Option<&Promise<'js>> {
-        // SAFETY: `Promise` is `repr(transparent)` over `Value`.
-        self.is_promise().then(|| unsafe { &*(self as *const Value<'js> as *const Promise<'js>) })
-    }
-
-    pub fn as_exception(&self) -> Option<&Exception<'js>> {
-        // SAFETY: `Exception` is `repr(transparent)` over `Object` over `Value`.
-        self.is_error().then(|| unsafe { &*(self as *const Value<'js> as *const Exception<'js>) })
-    }
-
-    pub fn into_string(self) -> Option<String<'js>> {
-        self.try_into_string().ok()
-    }
-    pub fn into_symbol(self) -> Option<Symbol<'js>> {
-        self.try_into_symbol().ok()
-    }
-    pub fn into_big_int(self) -> Option<BigInt<'js>> {
-        self.try_into_big_int().ok()
-    }
-    pub fn into_object(self) -> Option<Object<'js>> {
-        self.try_into_object().ok()
-    }
-    pub fn into_function(self) -> Option<Function<'js>> {
-        self.try_into_function().ok()
-    }
-    pub fn into_constructor(self) -> Option<Constructor<'js>> {
-        self.try_into_constructor().ok()
-    }
-    pub fn into_array(self) -> Option<Array<'js>> {
-        self.try_into_array().ok()
-    }
-    pub fn into_promise(self) -> Option<Promise<'js>> {
-        self.try_into_promise().ok()
-    }
-    pub fn into_exception(self) -> Option<Exception<'js>> {
-        self.try_into_exception().ok()
-    }
-
-    pub fn try_into_string(self) -> core::result::Result<String<'js>, Self> {
-        if self.is_string() { Ok(String(self)) } else { Err(self) }
-    }
-    pub fn try_into_symbol(self) -> core::result::Result<Symbol<'js>, Self> {
-        if self.is_symbol() { Ok(Symbol(self)) } else { Err(self) }
-    }
-    pub fn try_into_big_int(self) -> core::result::Result<BigInt<'js>, Self> {
-        if self.is_big_int() { Ok(BigInt(self)) } else { Err(self) }
-    }
-    pub fn try_into_object(self) -> core::result::Result<Object<'js>, Self> {
-        if self.is_object() { Ok(Object(self)) } else { Err(self) }
-    }
-    pub fn try_into_function(self) -> core::result::Result<Function<'js>, Self> {
-        if self.is_function() { Ok(Function(Object(self))) } else { Err(self) }
-    }
-    pub fn try_into_constructor(self) -> core::result::Result<Constructor<'js>, Self> {
-        if self.is_constructor() { Ok(Constructor(Function(Object(self)))) } else { Err(self) }
-    }
-    pub fn try_into_array(self) -> core::result::Result<Array<'js>, Self> {
-        if self.is_array() { Ok(Array(Object(self))) } else { Err(self) }
-    }
-    pub fn try_into_promise(self) -> core::result::Result<Promise<'js>, Self> {
-        if self.is_promise() { Ok(Promise(Object(self))) } else { Err(self) }
-    }
-    pub fn try_into_exception(self) -> core::result::Result<Exception<'js>, Self> {
-        if self.is_error() { Ok(Exception(Object(self))) } else { Err(self) }
-    }
-
-    /// `String(value)`; never throws (failures collapse to `[exception]`).
+    /// `String(value)` for a message or a log. A value whose conversion throws
+    /// becomes the name of its type in brackets.
     pub fn to_string_lossy(&self) -> std::string::String {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let raw = unsafe { ffi::JSValueToStringCopy(self.ctx.raw(), self.raw, &mut exception) };
-        // SAFETY: owned string or null.
-        match unsafe { JsString::from_raw(raw) } {
-            Some(s) if exception.is_null() => s.to_rust_string(),
-            _ => "[exception]".to_string(),
+        let text = self.ctx.quietly(|| match self.as_symbol() {
+            Some(symbol) => symbol.to_text(),
+            None => self.coerce_to_string()?.to_string(),
+        });
+        text.unwrap_or_else(|| format!("[{}]", self.type_name()))
+    }
+
+    /// `` `${value}` ``. Throws for a symbol, and what the `toString` of an object
+    /// throws.
+    pub(crate) fn coerce_to_string(&self) -> Result<String<'js>> {
+        if let Some(string) = self.as_string() {
+            return Ok(string.clone());
         }
+        let ctx = self.ctx;
+        // SAFETY: a live context and value.
+        ctx.check_value(|exception| unsafe { ffi::bun_embed_to_string(ctx.global(), self.raw(), exception) }).map(String)
     }
 
-    /// `JSON.stringify(value)`; `Ok(None)` when not representable.
+    /// `JSON.stringify(value)`; `None` for a value that JSON cannot represent.
     pub fn to_json(&self) -> Result<Option<std::string::String>> {
-        self.ctx.json_stringify_to_rust(self)
+        self.ctx.json_stringify(self)?.map(|json| json.to_string()).transpose()
     }
 
-    /// Convert into a Rust type.
+    /// Convert to a Rust type.
     pub fn get<T: FromJs<'js>>(&self) -> Result<T> {
         T::from_js(&self.ctx, self.clone())
     }
 
-    pub(crate) fn raw_object(&self) -> ffi::JSObjectRef {
-        self.raw as ffi::JSObjectRef
+    /// `value instanceof class`.
+    pub fn is_instance_of(&self, class: impl AsRef<Value<'js>>) -> Result<bool> {
+        let class = class.as_ref();
+        if !class.is_object() {
+            return Err(Error::new_from_js(class.type_name(), "class"));
+        }
+        // SAFETY: a live context, value and object.
+        self.ctx.check(|exception| unsafe {
+            ffi::JSValueIsInstanceOfConstructor(self.ctx.global(), self.raw(), class.raw(), exception)
+        })
+    }
+
+    // For the macros below, where a type may wrap a `Value` or another type.
+    fn wrap(value: Value<'js>) -> Self {
+        value
+    }
+    pub(crate) fn into_value(self) -> Value<'js> {
+        self
+    }
+    pub(crate) fn as_value(&self) -> &Value<'js> {
+        self
     }
 }
 
 impl Clone for Value<'_> {
+    #[inline]
     fn clone(&self) -> Self {
-        if encoding::is_cell(self.raw as usize) {
-            // SAFETY: live cell; protections are counted.
-            unsafe { ffi::JSValueProtect(self.ctx.raw(), self.raw) };
-        }
-        Value { ctx: self.ctx, raw: self.raw }
+        Value { ctx: self.ctx, handle: self.ctx.inner.heap.root(self.raw()) }
     }
 }
 
 impl Drop for Value<'_> {
+    #[inline]
     fn drop(&mut self) {
-        if encoding::is_cell(self.raw as usize) {
-            // SAFETY: balances the protect taken in `from_raw` / `clone`.
-            unsafe { ffi::JSValueUnprotect(self.ctx.raw(), self.raw) };
-        }
-    }
-}
-
-impl fmt::Debug for Value<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.type_of() {
-            Type::String => write!(f, "{:?}", self.to_string_lossy()),
-            Type::Object | Type::Array => match self.to_json() {
-                Ok(Some(json)) if json.len() <= 512 => write!(f, "{json}"),
-                _ => write!(f, "[{}]", self.to_string_lossy()),
-            },
-            Type::Exception => write!(f, "[{}]", self.to_string_lossy()),
-            Type::Symbol => write!(f, "{}", self.to_string_lossy()),
-            _ => write!(f, "{}", self.to_string_lossy()),
-        }
+        self.ctx.inner.heap.release(&self.handle);
     }
 }
 
@@ -550,497 +322,371 @@ impl<'js> AsRef<Value<'js>> for Value<'js> {
     }
 }
 
+/// `===`.
 impl PartialEq for Value<'_> {
     fn eq(&self, other: &Self) -> bool {
-        // SAFETY: live values.
-        unsafe { ffi::JSValueIsStrictEqual(self.ctx.raw(), self.raw, other.raw) }
+        // SAFETY: a live context and values.
+        unsafe { ffi::JSValueIsStrictEqual(self.ctx.global(), self.raw(), other.raw()) }
     }
 }
 
-macro_rules! newtype_common {
-    ($t:ident($inner:ident), $inner_ty:ty) => {
-        impl<'js> $t<'js> {
-            pub fn ctx(&self) -> &Ctx<'js> {
-                self.as_value().ctx()
+impl fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.type_of() {
+            Type::String => write!(f, "{:?}", self.to_string_lossy()),
+            Type::BigInt => write!(f, "{}n", self.to_string_lossy()),
+            Type::Object | Type::Array => match self.ctx.quietly(|| self.to_json()) {
+                Some(Some(json)) if json.len() <= 512 => f.write_str(&json),
+                _ => write!(f, "[{}]", self.to_string_lossy()),
+            },
+            Type::Function | Type::Constructor | Type::Exception | Type::Promise => {
+                write!(f, "[{}]", self.to_string_lossy())
             }
-            pub fn as_raw(&self) -> ffi::JSValueRef {
-                self.as_value().as_raw()
-            }
+            _ => f.write_str(&self.to_string_lossy()),
         }
-        impl<'js> Deref for $t<'js> {
-            type Target = $inner_ty;
-            fn deref(&self) -> &$inner_ty {
-                &self.0
+    }
+}
+
+/// The raw values of `values`, which keep them alive.
+pub(crate) fn raw_values(values: &[Value<'_>]) -> SmallVec<[RawValue; 8]> {
+    values.iter().map(Value::raw).collect()
+}
+
+// ─── The types of values ─────────────────────────────────────────────────
+
+macro_rules! value_types {
+    ($($(#[$doc:meta])* $t:ident($inner:ident) $name:literal, $kind:expr, $is:ident $as:ident $into:ident $try_into:ident;)*) => {
+        impl<'js> Value<'js> {$(
+            pub fn $is(&self) -> bool {
+                self.kind() & $kind != 0
             }
-        }
-        impl<'js> AsRef<Value<'js>> for $t<'js> {
-            fn as_ref(&self) -> &Value<'js> {
-                self.as_value()
+            pub fn $as(&self) -> Option<&$t<'js>> {
+                // SAFETY: the types are transparent wrappers around a `Value`,
+                // and it is of the right kind.
+                self.$is().then(|| unsafe { &*core::ptr::from_ref(self).cast::<$t<'js>>() })
             }
-        }
-        impl PartialEq for $t<'_> {
-            fn eq(&self, other: &Self) -> bool {
-                self.as_value() == other.as_value()
+            pub fn $into(self) -> Option<$t<'js>> {
+                self.$try_into().ok()
             }
-        }
+            pub fn $try_into(self) -> core::result::Result<$t<'js>, Self> {
+                if self.$is() { Ok($t::wrap(self)) } else { Err(self) }
+            }
+        )*}
+        $(
+            $(#[$doc])*
+            #[repr(transparent)]
+            #[derive(Clone)]
+            pub struct $t<'js>(pub(crate) $inner<'js>);
+
+            impl<'js> $t<'js> {
+                pub(crate) fn wrap(value: Value<'js>) -> Self {
+                    $t($inner::wrap(value))
+                }
+                pub fn from_value(value: Value<'js>) -> Result<Self> {
+                    value.$try_into().map_err(|value| Error::new_from_js(value.type_name(), $name))
+                }
+                pub fn as_value(&self) -> &Value<'js> {
+                    self.0.as_value()
+                }
+                pub fn into_value(self) -> Value<'js> {
+                    self.0.into_value()
+                }
+                pub fn as_inner(&self) -> &$inner<'js> {
+                    &self.0
+                }
+                pub fn into_inner(self) -> $inner<'js> {
+                    self.0
+                }
+            }
+
+            impl<'js> Deref for $t<'js> {
+                type Target = $inner<'js>;
+                fn deref(&self) -> &$inner<'js> {
+                    &self.0
+                }
+            }
+            impl<'js> AsRef<Value<'js>> for $t<'js> {
+                fn as_ref(&self) -> &Value<'js> {
+                    self.as_value()
+                }
+            }
+            impl PartialEq for $t<'_> {
+                fn eq(&self, other: &Self) -> bool {
+                    self.as_value() == other.as_value()
+                }
+            }
+            impl<'js> From<$t<'js>> for Value<'js> {
+                fn from(value: $t<'js>) -> Self {
+                    value.into_value()
+                }
+            }
+            impl<'js> IntoJs<'js> for $t<'js> {
+                fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                    Ok(self.into_value())
+                }
+            }
+            impl<'js> IntoJs<'js> for &$t<'js> {
+                fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                    Ok(self.as_value().clone())
+                }
+            }
+            impl<'js> FromJs<'js> for $t<'js> {
+                fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+                    $t::from_value(value)
+                }
+            }
+        )*
     };
+}
+
+macro_rules! object_types {
+    ($($t:ident)*) => {$(
+        impl<'js> $t<'js> {
+            pub fn as_object(&self) -> &crate::Object<'js> {
+                self
+            }
+            pub fn into_object(self) -> crate::Object<'js> {
+                crate::Object(self.into_value())
+            }
+        }
+    )*};
+}
+
+value_types! {
+    /// A string.
+    String(Value) "string", kind::STRING, is_string as_string into_string try_into_string;
+    /// A symbol.
+    Symbol(Value) "symbol", kind::SYMBOL, is_symbol as_symbol into_symbol try_into_symbol;
+    /// A `BigInt`.
+    BigInt(Value) "big_int", kind::BIG_INT, is_big_int as_big_int into_big_int try_into_big_int;
+    /// A function. `function.rs` has how to make and call one.
+    Function(Object) "function", kind::CALLABLE, is_function as_function into_function try_into_function;
+    /// A function to call with `new`.
+    Constructor(Function) "constructor", kind::CONSTRUCTOR, is_constructor as_constructor into_constructor try_into_constructor;
+    /// An array.
+    Array(Object) "array", kind::ARRAY, is_array as_array into_array try_into_array;
+    /// A promise.
+    Promise(Object) "promise", kind::PROMISE, is_promise as_promise into_promise try_into_promise;
+}
+object_types!(Function Constructor Array Promise);
+
+impl<'js> Value<'js> {
+    pub fn is_object(&self) -> bool {
+        self.kind() & kind::OBJECT != 0
+    }
+    pub fn as_object(&self) -> Option<&Object<'js>> {
+        // SAFETY: `Object` is a transparent wrapper around a `Value`.
+        self.is_object().then(|| unsafe { &*core::ptr::from_ref(self).cast::<Object<'js>>() })
+    }
+    pub fn into_object(self) -> Option<Object<'js>> {
+        self.try_into_object().ok()
+    }
+    pub fn try_into_object(self) -> core::result::Result<Object<'js>, Self> {
+        if self.is_object() { Ok(Object(self)) } else { Err(self) }
+    }
+
+    /// Whether this is an `Error`, by its class or by its prototypes.
+    pub fn is_exception(&self) -> bool {
+        self.kind() & kind::ERROR != 0
+    }
+    pub fn as_exception(&self) -> Option<&Exception<'js>> {
+        // SAFETY: `Exception` is a transparent wrapper around an `Object`.
+        self.is_exception().then(|| unsafe { &*core::ptr::from_ref(self).cast::<Exception<'js>>() })
+    }
+    pub fn into_exception(self) -> Option<Exception<'js>> {
+        self.try_into_exception().ok()
+    }
+    pub fn try_into_exception(self) -> core::result::Result<Exception<'js>, Self> {
+        if self.is_exception() { Ok(Exception(Object(self))) } else { Err(self) }
+    }
 }
 
 // ─── String ──────────────────────────────────────────────────────────────
 
-/// A JavaScript string value.
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct String<'js>(pub(crate) Value<'js>);
-
 impl<'js> String<'js> {
     pub fn from_str(ctx: Ctx<'js>, value: &str) -> Result<Self> {
-        Ok(String(ctx.string(value)))
+        ctx.string(value).map(String)
     }
 
-    /// Convert to a Rust string.
+    /// Copy the string to Rust. A surrogate without its other half becomes
+    /// U+FFFD, because Rust strings cannot hold one.
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> Result<std::string::String> {
-        Ok(self.0.to_string_lossy())
-    }
-
-    pub fn into_value(self) -> Value<'js> {
-        self.0
-    }
-
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0
+        let ctx = self.ctx;
+        let mut text = ffi::StringCharacters { characters: core::ptr::null(), length: 0, is_8bit: true };
+        // SAFETY: a live context and string, and a valid out pointer.
+        ctx.check(|exception| unsafe {
+            ffi::bun_embed_string_characters(ctx.global(), self.raw(), &mut text, exception)
+        })?;
+        if text.characters.is_null() {
+            return Ok(std::string::String::new());
+        }
+        // SAFETY: the characters live as long as the string, and no script runs
+        // while they are copied.
+        unsafe {
+            if text.is_8bit {
+                Ok(from_latin1(core::slice::from_raw_parts(text.characters.cast(), text.length)))
+            } else {
+                let characters = core::slice::from_raw_parts(text.characters.cast(), text.length);
+                Ok(std::string::String::from_utf16_lossy(characters))
+            }
+        }
     }
 }
-newtype_common!(String(Value), Value<'js>);
+
+fn from_latin1(characters: &[u8]) -> std::string::String {
+    if characters.is_ascii() {
+        // SAFETY: ASCII is UTF-8.
+        return unsafe { std::string::String::from_utf8_unchecked(characters.to_vec()) };
+    }
+    // At most two bytes for each character.
+    let mut text = std::string::String::with_capacity(characters.len() * 2);
+    text.extend(characters.iter().map(|&character| char::from(character)));
+    text
+}
 
 impl fmt::Debug for String<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0.to_string_lossy())
+        self.0.fmt(f)
     }
 }
 
 // ─── Symbol ──────────────────────────────────────────────────────────────
 
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Symbol<'js>(pub(crate) Value<'js>);
+macro_rules! well_known_symbols {
+    ($($method:ident $name:literal)*) => {$(
+        #[doc = concat!("`Symbol.", $name, "`.")]
+        pub fn $method(ctx: Ctx<'js>) -> Symbol<'js> {
+            ctx.well_known_symbol($name)
+        }
+    )*};
+}
 
 impl<'js> Symbol<'js> {
     /// `Symbol(description)`.
     pub fn new(ctx: Ctx<'js>, description: &str) -> Result<Self> {
-        let description = JsString::new(description);
-        // SAFETY: valid context and string.
-        let raw = unsafe { ffi::JSValueMakeSymbol(ctx.raw(), description.as_raw()) };
-        // SAFETY: fresh value.
-        Ok(Symbol(unsafe { Value::from_raw(ctx, raw) }))
+        // SAFETY: a live context. The call copies the description.
+        ctx.check_value(|_| unsafe {
+            ffi::bun_embed_symbol_create(ctx.global(), description.as_ptr(), description.len())
+        })
+        .map(Symbol)
     }
 
-    fn well_known(ctx: Ctx<'js>, name: &str) -> Symbol<'js> {
-        let symbol: Object<'js> = ctx.globals().get("Symbol").expect("Symbol global");
-        symbol.get::<_, Symbol<'js>>(name).expect("well-known symbol")
+    well_known_symbols! {
+        async_iterator "asyncIterator"
+        has_instance "hasInstance"
+        is_concat_spreadable "isConcatSpreadable"
+        iterator "iterator"
+        match_ "match"
+        match_all "matchAll"
+        replace "replace"
+        search "search"
+        species "species"
+        split "split"
+        to_primitive "toPrimitive"
+        to_string_tag "toStringTag"
+        unscopables "unscopables"
     }
 
-    pub fn iterator(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "iterator")
-    }
-    pub fn async_iterator(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "asyncIterator")
-    }
-    pub fn has_instance(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "hasInstance")
-    }
-    pub fn to_primitive(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "toPrimitive")
-    }
-    pub fn to_string_tag(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "toStringTag")
-    }
-    pub fn species(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "species")
-    }
-    pub fn unscopables(ctx: Ctx<'js>) -> Symbol<'js> {
-        Symbol::well_known(ctx, "unscopables")
-    }
-
-    /// `symbol.description` (`undefined` when there is none).
+    /// `symbol.description`, which is `undefined` if there is none.
     pub fn description(&self) -> Result<Value<'js>> {
-        let ctx = *self.ctx();
-        ctx.function("symbolDescription")?.call((self.as_value(),))
+        let ctx = self.ctx;
+        // SAFETY: a live context and symbol.
+        ctx.check_value(|_| unsafe { ffi::bun_embed_symbol_description(ctx.global(), self.raw()) })
     }
 
-    pub fn into_value(self) -> Value<'js> {
-        self.0
-    }
-
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0
+    /// `String(symbol)`.
+    pub(crate) fn to_text(&self) -> Result<std::string::String> {
+        let description = self.description()?.into_string().map(|text| text.to_string()).transpose()?;
+        Ok(format!("Symbol({})", description.unwrap_or_default()))
     }
 }
-newtype_common!(Symbol(Value), Value<'js>);
 
 impl fmt::Debug for Symbol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.to_string_lossy())
+        self.0.fmt(f)
     }
 }
 
 // ─── BigInt ──────────────────────────────────────────────────────────────
 
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct BigInt<'js>(pub(crate) Value<'js>);
-
 impl<'js> BigInt<'js> {
     pub fn from_i64(ctx: Ctx<'js>, value: i64) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context.
-        let raw = unsafe { ffi::JSBigIntCreateWithInt64(ctx.raw(), value, &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh value.
-        Ok(BigInt(unsafe { Value::from_raw(ctx, raw) }))
+        // SAFETY: a live context.
+        ctx.check_value(|exception| unsafe { ffi::JSBigIntCreateWithInt64(ctx.global(), value, exception) }).map(BigInt)
     }
 
     pub fn from_u64(ctx: Ctx<'js>, value: u64) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context.
-        let raw = unsafe { ffi::JSBigIntCreateWithUInt64(ctx.raw(), value, &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh value.
-        Ok(BigInt(unsafe { Value::from_raw(ctx, raw) }))
+        // SAFETY: a live context.
+        ctx.check_value(|exception| unsafe { ffi::JSBigIntCreateWithUInt64(ctx.global(), value, exception) }).map(BigInt)
     }
 
+    /// The value as an `i64`. An error if it does not fit.
     pub fn to_i64(&self) -> Result<i64> {
-        let ctx = *self.ctx();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToInt64(ctx.raw(), self.0.raw, &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(n)
+        self.exact_i64()?.ok_or_else(|| Error::new_from_js_message("big_int", "i64", OUT_OF_RANGE))
     }
 
+    /// The value as a `u64`. An error if it does not fit.
     pub fn to_u64(&self) -> Result<u64> {
-        let ctx = *self.ctx();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToUInt64(ctx.raw(), self.0.raw, &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(n)
+        self.exact_u64()?.ok_or_else(|| Error::new_from_js_message("big_int", "u64", OUT_OF_RANGE))
     }
 
-    pub fn into_value(self) -> Value<'js> {
-        self.0
+    // The C API's conversions drop the high bits, so these compare the result.
+    fn exact_i64(&self) -> Result<Option<i64>> {
+        let (ctx, raw) = (self.ctx, self.raw());
+        // SAFETY: a live context and value, here and below.
+        let n = ctx.check(|exception| unsafe { ffi::JSValueToInt64(ctx.global(), raw, exception) })?;
+        let order = ctx.check(|exception| unsafe { ffi::JSValueCompareInt64(ctx.global(), raw, n, exception) })?;
+        Ok((order == ffi::RELATION_EQUAL).then_some(n))
     }
 
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0
+    fn exact_u64(&self) -> Result<Option<u64>> {
+        let (ctx, raw) = (self.ctx, self.raw());
+        // SAFETY: a live context and value, here and below.
+        let n = ctx.check(|exception| unsafe { ffi::JSValueToUInt64(ctx.global(), raw, exception) })?;
+        let order = ctx.check(|exception| unsafe { ffi::JSValueCompareUInt64(ctx.global(), raw, n, exception) })?;
+        Ok((order == ffi::RELATION_EQUAL).then_some(n))
+    }
+
+    /// The value, if it fits in 64 bits with or without a sign.
+    fn to_i128(&self) -> Result<Option<i128>> {
+        Ok(match self.exact_i64()? {
+            Some(n) => Some(n.into()),
+            None => self.exact_u64()?.map(i128::from),
+        })
+    }
+
+    /// The nearest `f64`.
+    pub fn to_f64(&self) -> Result<f64> {
+        let digits = self.coerce_to_string()?.to_string()?;
+        digits.parse().map_err(|_| Error::new_from_js("big_int", "f64"))
     }
 }
-newtype_common!(BigInt(Value), Value<'js>);
+
+const OUT_OF_RANGE: &str = "the number is out of range";
 
 impl fmt::Debug for BigInt<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}n", self.0.to_string_lossy())
-    }
-}
-
-// ─── Object ──────────────────────────────────────────────────────────────
-
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Object<'js>(pub(crate) Value<'js>);
-
-impl<'js> Object<'js> {
-    pub fn new(ctx: Ctx<'js>) -> Result<Self> {
-        // SAFETY: valid context.
-        let raw = unsafe { ffi::JSObjectMake(ctx.raw(), core::ptr::null_mut(), core::ptr::null_mut()) };
-        // SAFETY: fresh object.
-        Ok(Object(unsafe { Value::from_raw(ctx, raw) }))
-    }
-
-    pub fn into_value(self) -> Value<'js> {
-        self.0
-    }
-
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0
-    }
-
-    /// Alias of [`into_value`](Self::into_value).
-    pub fn into_inner(self) -> Value<'js> {
-        self.0
-    }
-
-    pub fn get<K: IntoAtom<'js>, V: FromJs<'js>>(&self, key: K) -> Result<V> {
-        let key = key.into_atom(&self.ctx)?;
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live object and key.
-        let raw = unsafe { ffi::JSObjectGetPropertyForKey(self.ctx.raw(), self.raw_object(), key.0.raw, &mut exception) };
-        crate::function::resume_pending_panic();
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        // SAFETY: value from the C API.
-        V::from_js(&self.ctx, unsafe { Value::from_raw(self.ctx, raw) })
-    }
-
-    pub fn set<K: IntoAtom<'js>, V: IntoJs<'js>>(&self, key: K, value: V) -> Result<()> {
-        let key = key.into_atom(&self.ctx)?;
-        let value = value.into_js(&self.ctx)?;
-        // Strict-mode semantics: assigning to a read-only property throws,
-        // matching rquickjs (`'key' is read-only`).
-        let set = self.ctx.function("setStrict")?;
-        set.call_raw(&[self.raw, key.0.raw, value.raw])?;
-        Ok(())
-    }
-
-    pub fn contains_key<K: IntoAtom<'js>>(&self, key: K) -> Result<bool> {
-        let key = key.into_atom(&self.ctx)?;
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live object and key.
-        let has = unsafe { ffi::JSObjectHasPropertyForKey(self.ctx.raw(), self.raw_object(), key.0.raw, &mut exception) };
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        Ok(has)
-    }
-
-    pub fn remove<K: IntoAtom<'js>>(&self, key: K) -> Result<()> {
-        let key = key.into_atom(&self.ctx)?;
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live object and key.
-        unsafe { ffi::JSObjectDeletePropertyForKey(self.ctx.raw(), self.raw_object(), key.0.raw, &mut exception) };
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        Ok(())
-    }
-
-    /// Own enumerable string keys.
-    pub fn keys<K: FromAtom<'js>>(&self) -> ObjectKeysIter<'js, K> {
-        self.own_keys(Filter::new().string().enum_only())
-    }
-
-    /// Own enumerable string properties.
-    pub fn props<K: FromAtom<'js>, V: FromJs<'js>>(&self) -> ObjectIter<'js, K, V> {
-        self.own_props(Filter::new().string().enum_only())
-    }
-
-    /// Own keys matching `filter`.
-    pub fn own_keys<K: FromAtom<'js>>(&self, filter: Filter) -> ObjectKeysIter<'js, K> {
-        ObjectKeysIter { keys: crate::object::own_key_values(self, filter), _marker: core::marker::PhantomData }
-    }
-
-    /// Own properties matching `filter`.
-    pub fn own_props<K: FromAtom<'js>, V: FromJs<'js>>(&self, filter: Filter) -> ObjectIter<'js, K, V> {
-        ObjectIter { object: self.clone(), keys: crate::object::own_key_values(self, filter), _marker: core::marker::PhantomData }
-    }
-
-    /// Define a property with a descriptor (see [`Property`] / [`Accessor`]).
-    pub fn prop<K: IntoAtom<'js>, P: AsProperty<'js>>(&self, key: K, prop: P) -> Result<()> {
-        let key = key.into_atom(&self.ctx)?;
-        prop.define(&self.ctx, self, &key)
-    }
-
-    pub fn prototype(&self) -> Option<Object<'js>> {
-        // SAFETY: live object.
-        let raw = unsafe { ffi::JSObjectGetPrototype(self.ctx.raw(), self.raw_object()) };
-        // SAFETY: value from the C API.
-        unsafe { Value::from_raw(self.ctx, raw) }.into_object()
-    }
-
-    pub fn set_prototype(&self, prototype: Option<&Object<'js>>) -> Result<()> {
-        let value = match prototype {
-            Some(p) => p.0.clone(),
-            None => Value::new_null(self.ctx),
-        };
-        // SAFETY: live objects.
-        unsafe { ffi::JSObjectSetPrototype(self.ctx.raw(), self.raw_object(), value.raw) };
-        Ok(())
-    }
-
-    pub fn is_instance_of(&self, class: impl AsRef<Value<'js>>) -> bool {
-        let class = class.as_ref();
-        if !class.is_object() {
-            return false;
-        }
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live values.
-        let result = unsafe { ffi::JSValueIsInstanceOfConstructor(self.ctx.raw(), self.raw, class.raw_object(), &mut exception) };
-        result && exception.is_null()
-    }
-
-    /// `new this(...args)`.
-    pub fn construct<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        let args = args.into_args(&self.ctx)?;
-        let raw_args: Vec<ffi::JSValueRef> = args.args.iter().map(|a| a.raw).collect();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live object; args are live values.
-        let raw = unsafe {
-            ffi::JSObjectCallAsConstructor(self.ctx.raw(), self.raw_object(), raw_args.len(), raw_args.as_ptr(), &mut exception)
-        };
-        crate::function::resume_pending_panic();
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        // SAFETY: object from the C API.
-        R::from_js(&self.ctx, unsafe { Value::from_raw(self.ctx, raw) })
-    }
-}
-newtype_common!(Object(Value), Value<'js>);
-
-impl<'js> IntoIterator for Object<'js> {
-    type Item = Result<(Atom<'js>, Value<'js>)>;
-    type IntoIter = ObjectIter<'js, Atom<'js>, Value<'js>>;
-    fn into_iter(self) -> Self::IntoIter {
-        let keys = crate::object::own_key_values(&self, Filter::new().string().enum_only());
-        ObjectIter { object: self, keys, _marker: core::marker::PhantomData }
-    }
-}
-
-/// Iterator over object keys (see [`Object::keys`]).
-pub struct ObjectKeysIter<'js, K> {
-    keys: std::vec::IntoIter<Atom<'js>>,
-    _marker: core::marker::PhantomData<K>,
-}
-
-impl<'js, K: FromAtom<'js>> Iterator for ObjectKeysIter<'js, K> {
-    type Item = Result<K>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.keys.next().map(K::from_atom)
-    }
-}
-
-impl fmt::Debug for Object<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-// ─── Function / Constructor (behaviour in function.rs) ───────────────────
-
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Function<'js>(pub(crate) Object<'js>);
-
-impl<'js> Function<'js> {
-    pub fn into_value(self) -> Value<'js> {
-        self.0.0
-    }
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0.0
-    }
-    pub fn as_object(&self) -> &Object<'js> {
-        &self.0
-    }
-    pub fn into_object(self) -> Object<'js> {
-        self.0
-    }
-    /// The underlying object (rquickjs naming).
-    pub fn into_inner(self) -> Object<'js> {
-        self.0
-    }
-    pub fn as_inner(&self) -> &Object<'js> {
-        &self.0
-    }
-}
-newtype_common!(Function(Object), Object<'js>);
-
-impl fmt::Debug for Function<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[function {}]", self.0.get::<_, Value<'_>>("name").map(|v| v.to_string_lossy()).unwrap_or_default())
-    }
-}
-
-/// A function usable with `new`.
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Constructor<'js>(pub(crate) Function<'js>);
-
-impl<'js> Constructor<'js> {
-    pub fn into_value(self) -> Value<'js> {
-        self.0.0.0
-    }
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0.0.0
-    }
-    pub fn as_function(&self) -> &Function<'js> {
-        &self.0
-    }
-    pub fn into_function(self) -> Function<'js> {
-        self.0
-    }
-    pub fn as_object(&self) -> &Object<'js> {
-        &self.0.0
-    }
-    pub fn into_object(self) -> Object<'js> {
-        self.0.0
-    }
-    pub fn into_inner(self) -> Function<'js> {
-        self.0
-    }
-    pub fn as_inner(&self) -> &Function<'js> {
-        &self.0
-    }
-    pub fn from_function(function: Function<'js>) -> Option<Self> {
-        function.is_constructor().then(|| Constructor(function))
-    }
-}
-newtype_common!(Constructor(Function), Function<'js>);
-
-impl fmt::Debug for Constructor<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[constructor {}]", self.0.0.get::<_, Value<'_>>("name").map(|v| v.to_string_lossy()).unwrap_or_default())
+        self.0.fmt(f)
     }
 }
 
 // ─── Array ───────────────────────────────────────────────────────────────
 
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Array<'js>(pub(crate) Object<'js>);
-
 impl<'js> Array<'js> {
     pub fn new(ctx: Ctx<'js>) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context.
-        let raw = unsafe { ffi::JSObjectMakeArray(ctx.raw(), 0, core::ptr::null(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh array.
-        Ok(Array(Object(unsafe { Value::from_raw(ctx, raw) })))
+        Array::from_values(ctx, &[])
     }
 
-    pub fn into_value(self) -> Value<'js> {
-        self.0.0
-    }
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0.0
-    }
-    pub fn as_object(&self) -> &Object<'js> {
-        &self.0
-    }
-    pub fn into_object(self) -> Object<'js> {
-        self.0
-    }
-    pub fn into_inner(self) -> Object<'js> {
-        self.0
-    }
-    pub fn as_inner(&self) -> &Object<'js> {
-        &self.0
+    pub(crate) fn from_values(ctx: Ctx<'js>, values: &[Value<'js>]) -> Result<Self> {
+        let raw = raw_values(values);
+        // SAFETY: a live context and live values, which the call copies.
+        ctx.check_value(|exception| unsafe { ffi::JSObjectMakeArray(ctx.global(), raw.len(), raw.as_ptr(), exception) })
+            .map(Array::wrap)
     }
 
     pub fn len(&self) -> usize {
-        self.0.get::<_, f64>("length").map(|n| n as usize).unwrap_or(0)
+        self.0.get::<_, f64>("length").unwrap_or(0.0) as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1048,38 +694,31 @@ impl<'js> Array<'js> {
     }
 
     pub fn get<V: FromJs<'js>>(&self, index: usize) -> Result<V> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live array.
-        let raw = unsafe { ffi::JSObjectGetPropertyAtIndex(self.ctx.raw(), self.raw_object(), index as c_uint, &mut exception) };
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        // SAFETY: value from the C API.
-        V::from_js(&self.ctx, unsafe { Value::from_raw(self.ctx, raw) })
+        self.0.get(index)
     }
 
     pub fn set<V: IntoJs<'js>>(&self, index: usize, value: V) -> Result<()> {
-        let value = value.into_js(&self.ctx)?;
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live array and value.
-        unsafe { ffi::JSObjectSetPropertyAtIndex(self.ctx.raw(), self.raw_object(), index as c_uint, value.raw, &mut exception) };
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        Ok(())
+        self.0.set(index, value)
     }
 
     pub fn iter<V: FromJs<'js>>(&self) -> ArrayIter<'js, V> {
-        ArrayIter { array: self.clone(), index: 0, len: self.len(), _marker: core::marker::PhantomData }
+        ArrayIter { len: self.len(), array: self.clone(), index: 0, item: PhantomData }
     }
 }
-newtype_common!(Array(Object), Object<'js>);
 
+impl fmt::Debug for Array<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_value().fmt(f)
+    }
+}
+
+/// Goes through the items of an array; see [`Array::iter`]. The number of items is
+/// the length at the start.
 pub struct ArrayIter<'js, V> {
     array: Array<'js>,
     index: usize,
     len: usize,
-    _marker: core::marker::PhantomData<V>,
+    item: PhantomData<V>,
 }
 
 impl<'js, V: FromJs<'js>> Iterator for ArrayIter<'js, V> {
@@ -1088,13 +727,11 @@ impl<'js, V: FromJs<'js>> Iterator for ArrayIter<'js, V> {
         if self.index >= self.len {
             return None;
         }
-        let item = self.array.get(self.index);
         self.index += 1;
-        Some(item)
+        Some(self.array.get(self.index - 1))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.len.saturating_sub(self.index);
-        (remaining, Some(remaining))
+        (self.len - self.index, Some(self.len - self.index))
     }
 }
 
@@ -1108,18 +745,13 @@ impl<'js, V: FromJs<'js>> DoubleEndedIterator for ArrayIter<'js, V> {
     }
 }
 
+impl<'js, V: FromJs<'js>> ExactSizeIterator for ArrayIter<'js, V> {}
+
 impl<'js> IntoIterator for Array<'js> {
     type Item = Result<Value<'js>>;
     type IntoIter = ArrayIter<'js, Value<'js>>;
     fn into_iter(self) -> Self::IntoIter {
-        let len = self.len();
-        ArrayIter { array: self, index: 0, len, _marker: core::marker::PhantomData }
-    }
-}
-
-impl fmt::Debug for Array<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
+        self.iter()
     }
 }
 
@@ -1132,113 +764,110 @@ pub enum PromiseState {
     Rejected,
 }
 
-#[repr(transparent)]
-#[derive(Clone)]
-pub struct Promise<'js>(pub(crate) Object<'js>);
-
 impl<'js> Promise<'js> {
-    /// A new pending promise with its `resolve` / `reject` functions.
+    /// `Promise.withResolvers()`: a promise, and the functions that resolve and
+    /// reject it.
     pub fn new(ctx: &Ctx<'js>) -> Result<(Promise<'js>, Function<'js>, Function<'js>)> {
-        let mut resolve: ffi::JSObjectRef = core::ptr::null_mut();
-        let mut reject: ffi::JSObjectRef = core::ptr::null_mut();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context; out pointers are valid.
-        let raw = unsafe { ffi::JSObjectMakeDeferredPromise(ctx.raw(), &mut resolve, &mut reject, &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh objects from the C API.
-        unsafe {
-            Ok((
-                Promise(Object(Value::from_raw(*ctx, raw))),
-                Function(Object(Value::from_raw(*ctx, resolve))),
-                Function(Object(Value::from_raw(*ctx, reject))),
-            ))
-        }
+        let ctx = *ctx;
+        let (mut resolve, mut reject) = (0, 0);
+        // SAFETY: a live context and valid out pointers.
+        let promise = ctx.check_value(|exception| unsafe {
+            ffi::JSObjectMakeDeferredPromise(ctx.global(), &mut resolve, &mut reject, exception)
+        })?;
+        // SAFETY: the call made both functions, and `promise` was rooted without
+        // another allocation in between.
+        let (resolve, reject) = unsafe { (Value::from_raw(ctx, resolve), Value::from_raw(ctx, reject)) };
+        Ok((Promise::wrap(promise), Function::wrap(resolve), Function::wrap(reject)))
     }
 
-    pub fn into_value(self) -> Value<'js> {
-        self.0.0
-    }
-    pub fn as_value(&self) -> &Value<'js> {
-        &self.0.0
-    }
-    pub fn as_object(&self) -> &Object<'js> {
-        &self.0
-    }
-    pub fn into_object(self) -> Object<'js> {
-        self.0
-    }
-    pub fn into_inner(self) -> Object<'js> {
-        self.0
-    }
-    pub fn as_inner(&self) -> &Object<'js> {
-        &self.0
+    /// A promise for the output of `future`, which the runtime's executor runs.
+    pub(crate) fn from_future<R>(ctx: Ctx<'js>, future: impl Future<Output = R> + 'js) -> Result<Self>
+    where
+        R: IntoJs<'js> + 'js,
+    {
+        // SAFETY: a live context.
+        let promise = ctx.check_value(|_| unsafe { ffi::bun_embed_promise_create(ctx.global()) })?;
+        let settled = promise.clone();
+        ctx.spawn(async move {
+            let (value, rejected) = match future.await.into_js(&ctx) {
+                Ok(value) => (value, false),
+                Err(error) => (error.into_value(&ctx), true),
+            };
+            // SAFETY: a live context, promise and value.
+            unsafe { ffi::bun_embed_promise_settle(ctx.global(), settled.raw(), value.raw(), rejected) };
+        });
+        Ok(Promise::wrap(promise))
     }
 
     pub fn state(&self) -> PromiseState {
-        // SAFETY: live promise.
-        match unsafe { ffi::bun_embed_promise_status(self.encoded()) } {
+        // SAFETY: a live value.
+        match unsafe { ffi::bun_embed_promise_status(self.raw()) } {
             1 => PromiseState::Resolved,
             2 => PromiseState::Rejected,
             _ => PromiseState::Pending,
         }
     }
 
-    /// The settled value: `None` while pending, `Some(Ok(v))` when resolved,
-    /// `Some(Err(Error::Exception))` (with the reason pending on the context)
-    /// when rejected.
+    /// The outcome, or `None` while the promise is pending. If it was rejected,
+    /// this is `Error::Exception`, with the reason as the pending exception.
     pub fn result<V: FromJs<'js>>(&self) -> Option<Result<V>> {
-        match self.state() {
-            PromiseState::Pending => None,
-            PromiseState::Resolved => Some(V::from_js(&self.ctx, self.raw_result())),
-            PromiseState::Rejected => {
-                self.set_handled();
-                Some(Err(self.ctx.throw(self.raw_result())))
-            }
+        let state = self.state();
+        if state == PromiseState::Pending {
+            return None;
         }
+        // SAFETY: a live promise of the runtime's VM.
+        let value = unsafe { Value::from_raw(self.ctx, ffi::bun_embed_promise_result(self.ctx.inner.vm, self.raw())) };
+        Some(if state == PromiseState::Resolved {
+            V::from_js(&self.ctx, value)
+        } else {
+            self.set_handled();
+            Err(self.ctx.throw(value))
+        })
     }
 
-    pub(crate) fn raw_result(&self) -> Value<'js> {
-        // SAFETY: live promise; the VM pointer is the runtime's.
-        let raw = unsafe { ffi::bun_embed_promise_result(self.ctx.vm(), self.encoded()) };
-        // SAFETY: value from the VM.
-        unsafe { Value::from_raw(self.ctx, raw as ffi::JSValueRef) }
-    }
-
+    /// Rust deals with a rejection, so it is not an unhandled one.
     pub(crate) fn set_handled(&self) {
-        // SAFETY: live promise; the VM pointer is the runtime's.
-        unsafe { ffi::bun_embed_promise_set_handled(self.ctx.vm(), self.encoded()) }
+        // SAFETY: a live promise of the runtime's VM.
+        unsafe { ffi::bun_embed_promise_set_handled(self.ctx.inner.vm, self.raw()) }
     }
 
-    /// `promise.then(on_fulfilled, on_rejected)`.
+    /// Call `f` once the promise is settled, or soon if it already is.
+    pub(crate) fn on_settled(&self, f: impl FnOnce() + 'js) -> Result<()> {
+        let callback = Function::new(self.ctx, crate::function::OnceFn::new(f))?;
+        // SAFETY: a live context, promise and function.
+        unsafe { ffi::bun_embed_promise_on_settled(self.ctx.global(), self.raw(), callback.raw()) };
+        Ok(())
+    }
+
+    /// The promise's `then` function.
     pub fn then(&self) -> Result<Function<'js>> {
         self.0.get("then")
     }
 
-    /// Drive the event loop until this promise settles (synchronously).
+    /// Run the event loop until the promise is settled, and return the outcome.
+    /// This blocks the thread.
+    ///
+    /// Fails with [`Error::WouldBlock`] if the promise cannot settle: nothing is
+    /// left in the event loop, or this is called inside a function that script
+    /// called, where the event loop cannot run.
     pub fn finish<V: FromJs<'js>>(&self) -> Result<V> {
-        // The host observes the outcome; keep bun from reporting a rejection
-        // as unhandled in the meantime.
         self.set_handled();
-        self.ctx.run_deferred();
-        // SAFETY: the runtime's VM, on its thread; live promise.
-        match unsafe { ffi::bun_embed_vm_wait_for_promise(self.ctx.vm(), self.encoded()) } {
-            0 => {}
-            1 => return Err(Error::Stopped),
-            _ => return Err(Error::new_from_js("value", "promise")),
-        }
-        self.result().unwrap_or(Err(Error::Stopped))
+        self.run_until_settled();
+        self.result().unwrap_or(Err(Error::WouldBlock))
     }
 
-    /// Await this promise from Rust; the returned future drives Bun's event
-    /// loop while polled from [`AsyncContext::async_with`](crate::AsyncContext::async_with).
-    pub fn into_future<V: FromJs<'js>>(self) -> crate::async_rt::PromiseFuture<'js, V> {
+    pub(crate) fn run_until_settled(&self) {
+        self.ctx.run_until(|| self.state() != PromiseState::Pending, || self.ctx.has_work_left());
+    }
+
+    /// Await the promise in Rust, in the future given to
+    /// [`AsyncContext::async_with`](crate::AsyncContext::async_with) or
+    /// [`Ctx::spawn`].
+    pub fn into_future<V: FromJs<'js>>(self) -> PromiseFuture<'js, V> {
         self.set_handled();
-        crate::async_rt::PromiseFuture::new(self)
+        PromiseFuture::new(self)
     }
 }
-newtype_common!(Promise(Object), Object<'js>);
 
 impl fmt::Debug for Promise<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1248,44 +877,16 @@ impl fmt::Debug for Promise<'_> {
 
 // ─── Conversions ─────────────────────────────────────────────────────────
 
+/// A type that converts to a JavaScript value.
 pub trait IntoJs<'js> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>>;
 }
 
+/// A type that a JavaScript value converts to. There is no coercion: a string is
+/// not a number. For that there is [`Coerced`](crate::Coerced).
 pub trait FromJs<'js>: Sized {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self>;
 }
-
-/// Arguments for [`Function::call`]: tuples of [`IntoArg`](crate::function::IntoArg)
-/// values, optionally starting with [`This`](crate::function::This).
-pub trait IntoArgs<'js> {
-    fn into_args(self, ctx: &Ctx<'js>) -> Result<crate::function::Args<'js>>;
-
-    /// Call `function` with these arguments.
-    fn apply<R: FromJs<'js>>(self, function: &Function<'js>) -> Result<R>
-    where
-        Self: Sized,
-    {
-        let args = self.into_args(function.ctx())?;
-        function.call_arg(args)
-    }
-}
-
-macro_rules! into_js_self {
-    ($($t:ident),*) => {$(
-        impl<'js> IntoJs<'js> for $t<'js> {
-            fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                Ok(self.into_value())
-            }
-        }
-        impl<'js> IntoJs<'js> for &$t<'js> {
-            fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                Ok(self.clone().into_value())
-            }
-        }
-    )*};
-}
-into_js_self!(Object, Function, Constructor, Array, Promise, String, Symbol, BigInt, Exception);
 
 impl<'js> IntoJs<'js> for Value<'js> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
@@ -1307,69 +908,85 @@ impl<'js> IntoJs<'js> for bool {
         Ok(Value::new_bool(*ctx, self))
     }
 }
+
 macro_rules! into_js_number {
-    ($($t:ty),*) => {$(
+    ($($t:ty)*) => {$(
         impl<'js> IntoJs<'js> for $t {
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                Ok(Value::new_number(*ctx, self as f64))
+                Ok(Value::new_number(*ctx, self.into()))
             }
         }
     )*};
 }
-into_js_number!(f64, f32, i8, i16, i32, u8, u16, u32);
-macro_rules! into_js_big_number {
-    ($($t:ty),*) => {$(
+into_js_number!(f64 f32 u32);
+
+macro_rules! into_js_small_int {
+    ($($t:ty)*) => {$(
         impl<'js> IntoJs<'js> for $t {
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                // Numbers up to 2^53 stay plain numbers (like rquickjs);
-                // larger magnitudes become BigInt to avoid losing precision.
-                const MAX_SAFE: i128 = 1 << 53;
-                let wide = self as i128;
-                if wide.abs() <= MAX_SAFE {
+                Ok(Value::new_int(*ctx, self.into()))
+            }
+        }
+    )*};
+}
+into_js_small_int!(i8 i16 i32 u8 u16);
+
+macro_rules! into_js_big_int {
+    ($($t:ty => $wide:ty, $from:ident;)*) => {$(
+        /// A number if that is exact and safe (`Number.isSafeInteger`), and
+        /// otherwise a `BigInt`.
+        impl<'js> IntoJs<'js> for $t {
+            fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                const MAX_SAFE: i128 = (1 << 53) - 1;
+                if (self as i128).abs() <= MAX_SAFE {
                     Ok(Value::new_number(*ctx, self as f64))
-                } else if wide >= 0 {
-                    BigInt::from_u64(*ctx, self as u64).map(BigInt::into_value)
                 } else {
-                    BigInt::from_i64(*ctx, self as i64).map(BigInt::into_value)
+                    BigInt::$from(*ctx, self as $wide).map(BigInt::into_value)
                 }
             }
         }
     )*};
 }
-into_js_big_number!(i64, u64, usize, isize);
+into_js_big_int! {
+    i64 => i64, from_i64;
+    isize => i64, from_i64;
+    u64 => u64, from_u64;
+    usize => u64, from_u64;
+}
+
 impl<'js> IntoJs<'js> for &str {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(self))
+        ctx.string(self)
     }
 }
 impl<'js> IntoJs<'js> for std::string::String {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(&self))
+        ctx.string(&self)
     }
 }
 impl<'js> IntoJs<'js> for &std::string::String {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(self))
+        ctx.string(self)
     }
 }
 impl<'js> IntoJs<'js> for std::borrow::Cow<'_, str> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(&self))
+        ctx.string(&self)
     }
 }
-impl<'js> IntoJs<'js> for &std::ffi::CStr {
+impl<'js> IntoJs<'js> for &core::ffi::CStr {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(&self.to_string_lossy()))
+        ctx.string(&self.to_string_lossy())
     }
 }
 impl<'js> IntoJs<'js> for std::ffi::CString {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(&self.to_string_lossy()))
+        self.as_c_str().into_js(ctx)
     }
 }
 impl<'js> IntoJs<'js> for char {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(ctx.string(&self.to_string()))
+        ctx.string(self.encode_utf8(&mut [0; 4]))
     }
 }
 impl<'js, T: IntoJs<'js>> IntoJs<'js> for Result<T> {
@@ -1379,10 +996,7 @@ impl<'js, T: IntoJs<'js>> IntoJs<'js> for Result<T> {
 }
 impl<'js, T: IntoJs<'js>> IntoJs<'js> for Option<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        match self {
-            Some(v) => v.into_js(ctx),
-            None => Ok(Value::new_undefined(*ctx)),
-        }
+        self.map_or_else(|| Ok(Value::new_undefined(*ctx)), |value| value.into_js(ctx))
     }
 }
 
@@ -1390,27 +1004,6 @@ impl<'js> FromJs<'js> for Value<'js> {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(value)
     }
-}
-macro_rules! from_js_newtype {
-    ($($t:ident => $try:ident, $name:literal);* $(;)?) => {$(
-        impl<'js> FromJs<'js> for $t<'js> {
-            fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-                let type_name = value.type_name();
-                value.$try().map_err(|_| Error::new_from_js(type_name, $name))
-            }
-        }
-    )*};
-}
-from_js_newtype! {
-    Object => try_into_object, "object";
-    Function => try_into_function, "function";
-    Constructor => try_into_constructor, "constructor";
-    Array => try_into_array, "array";
-    Promise => try_into_promise, "promise";
-    String => try_into_string, "string";
-    Symbol => try_into_symbol, "symbol";
-    BigInt => try_into_big_int, "big_int";
-    Exception => try_into_exception, "exception";
 }
 impl<'js> FromJs<'js> for () {
     fn from_js(_ctx: &Ctx<'js>, _value: Value<'js>) -> Result<Self> {
@@ -1423,61 +1016,56 @@ impl<'js> FromJs<'js> for bool {
     }
 }
 impl<'js> FromJs<'js> for f64 {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        if let Some(n) = value.as_number() {
-            return Ok(n);
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        if let Some(number) = value.as_number() {
+            return Ok(number);
         }
-        let type_name = value.type_name();
-        if value.is_big_int() {
-            let mut exception: ffi::JSValueRef = core::ptr::null();
-            // SAFETY: live value.
-            let n = unsafe { ffi::JSValueToNumber(ctx.raw(), value.raw, &mut exception) };
-            if exception.is_null() {
-                return Ok(n);
-            }
-            let _ = ctx.throw_raw(exception);
-            let _ = ctx.catch();
-        }
-        Err(Error::new_from_js(type_name, "f64"))
+        value.as_big_int().ok_or_else(|| Error::new_from_js(value.type_name(), "f64"))?.to_f64()
     }
 }
 impl<'js> FromJs<'js> for f32 {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Ok(f64::from_js(ctx, value)? as f32)
+        f64::from_js(ctx, value).map(|number| number as f32)
     }
 }
+
+/// A number or `BigInt` as an integer, without rounding or wrapping.
+fn integer_from_js<T: TryFrom<i128>>(value: &Value<'_>, to: &'static str) -> Result<T> {
+    let message = if let Some(number) = value.as_number() {
+        // Saturates, which the comparison notices.
+        let integer = number as i128;
+        if integer as f64 != number {
+            "the number is not an integer"
+        } else if let Ok(integer) = T::try_from(integer) {
+            return Ok(integer);
+        } else {
+            OUT_OF_RANGE
+        }
+    } else if let Some(big_int) = value.as_big_int() {
+        match big_int.to_i128()?.map(T::try_from) {
+            Some(Ok(integer)) => return Ok(integer),
+            _ => OUT_OF_RANGE,
+        }
+    } else {
+        return Err(Error::new_from_js(value.type_name(), to));
+    };
+    Err(Error::new_from_js_message(value.type_name(), to, message))
+}
+
 macro_rules! from_js_int {
-    ($($t:ty),*) => {$(
+    ($($t:ty)*) => {$(
         impl<'js> FromJs<'js> for $t {
-            fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-                let type_name = value.type_name();
-                if let Some(i) = (value.is_int()).then(|| value.raw as usize as u32 as i32) {
-                    return <$t>::try_from(i).map_err(|_| Error::new_from_js(type_name, stringify!($t)));
-                }
-                if value.is_big_int() {
-                    let big = BigInt(value);
-                    return <$t>::try_from(big.to_i64()?).map_err(|_| Error::new_from_js("big_int", stringify!($t)));
-                }
-                if !value.is_number() {
-                    return Err(Error::new_from_js(type_name, stringify!($t)));
-                }
-                let n = f64::from_js(ctx, value)?;
-                if n.is_nan() || n.fract() != 0.0 || n < <$t>::MIN as f64 || n > <$t>::MAX as f64 {
-                    return Err(Error::new_from_js(type_name, stringify!($t)));
-                }
-                Ok(n as $t)
+            fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+                integer_from_js(&value, stringify!($t))
             }
         }
     )*};
 }
-from_js_int!(i8, i16, i32, i64, u8, u16, u32, u64, usize, isize);
+from_js_int!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize);
+
 impl<'js> FromJs<'js> for std::string::String {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let type_name = value.type_name();
-        if !value.is_string() {
-            return Err(Error::new_from_js(type_name, "string"));
-        }
-        Ok(value.to_string_lossy())
+        String::from_value(value)?.to_string()
     }
 }
 impl<'js> FromJs<'js> for char {
@@ -1485,16 +1073,18 @@ impl<'js> FromJs<'js> for char {
         let string = std::string::String::from_js(ctx, value)?;
         let mut chars = string.chars();
         match (chars.next(), chars.next()) {
-            (Some(c), None) => Ok(c),
-            _ => Err(Error::new_from_js_message("string", "char", "string was not a single character")),
+            (Some(char), None) => Ok(char),
+            _ => Err(Error::new_from_js_message("string", "char", "the string is not a single character")),
         }
     }
 }
+/// The outcome of the conversion, so that a function can deal with a failure.
 impl<'js, T: FromJs<'js>> FromJs<'js> for Result<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(T::from_js(ctx, value))
     }
 }
+/// `None` for `undefined` and `null`.
 impl<'js, T: FromJs<'js>> FromJs<'js> for Option<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         if value.is_undefined_or_null() { Ok(None) } else { T::from_js(ctx, value).map(Some) }

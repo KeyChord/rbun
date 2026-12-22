@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 
 mod common;
 
-use common::repo_root;
+use common::{reference_bun, repo_root};
 
 const OBSERVATION_FIELDS: [&str; 4] = ["status", "stdout", "stderr", "tree"];
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
@@ -37,19 +39,15 @@ fn bun_runtime_compatibility() {
 
 fn run_suite() -> Result<(), String> {
     let repo = repo_root();
-    let reference = std::env::var_os("RBUN_REFERENCE_BUN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo.join("packages/com/github/oven-sh/bun/dist/build/release/bun"));
+    let reference = reference_bun();
     let candidate = std::env::var_os("RBUN_COMPAT_HOST")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rbun-compat-host")));
     let driver = repo.join("compat/reference-driver.mjs");
     let filter = std::env::var("RBUN_COMPAT_FILTER").ok();
 
-    require_file(&reference, "reference Bun executable")?;
     require_file(&candidate, "rbun compatibility host")?;
     require_file(&driver, "reference import driver")?;
-    verify_reference_revision(&reference, &repo)?;
 
     let expected_path = repo.join("compat/expected-deviations.json");
     let expected_document: Value = serde_json::from_slice(
@@ -85,9 +83,10 @@ fn run_suite() -> Result<(), String> {
 
     let mut failures = Vec::new();
     let mut seen_expected = BTreeSet::new();
-    for case in &cases {
+    let observations = run_cases(&cases, &reference, &candidate, &driver);
+    for (case, observations) in cases.iter().zip(observations) {
         let (reference_observation, candidate_observation) =
-            match run_case(case, &reference, &candidate, &driver) {
+            match observations {
                 Ok(observations) => observations,
                 Err(error) => {
                     failures.push(format!("{}: {error}", case.name));
@@ -230,6 +229,30 @@ fn compare_case(
     }
 
     Ok(Comparison::Expected(reason.to_string()))
+}
+
+/// Run the cases, a few at a time: each has its own processes and directories.
+/// The results are in the order of the cases.
+fn run_cases(
+    cases: &[Case],
+    reference: &Path,
+    candidate: &Path,
+    driver: &Path,
+) -> Vec<Result<(Value, Value), String>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = cases.iter().map(|_| OnceLock::new()).collect();
+    let workers = thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2).min(4));
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(index) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|index| *index < cases.len()) {
+                    let result = run_case(&cases[index], reference, candidate, driver);
+                    results[index].set(result).expect("each case runs once");
+                }
+            });
+        }
+    });
+    results.into_iter().map(|result| result.into_inner().expect("every case ran")).collect()
 }
 
 fn run_case(
@@ -586,40 +609,6 @@ fn hex(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     output
-}
-
-fn verify_reference_revision(reference: &Path, repo: &Path) -> Result<(), String> {
-    let source = repo.join("packages/com/github/oven-sh/bun/src");
-    let expected_output = Command::new("git")
-        .arg("-C")
-        .arg(&source)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|error| format!("read Bun submodule revision: {error}"))?;
-    if !expected_output.status.success() {
-        return Err(format!(
-            "cannot read Bun submodule revision from {}: {}",
-            source.display(),
-            String::from_utf8_lossy(&expected_output.stderr).trim()
-        ));
-    }
-    let expected = String::from_utf8_lossy(&expected_output.stdout);
-    let expected = expected.trim();
-    let output = Command::new(reference)
-        .arg("--revision")
-        .output()
-        .map_err(|error| format!("run {} --revision: {error}", reference.display()))?;
-    let revision = String::from_utf8_lossy(&output.stdout);
-    let reported_sha = revision.trim().rsplit_once('+').map(|(_, sha)| sha);
-    if !output.status.success()
-        || !reported_sha.is_some_and(|sha| sha.len() >= 7 && expected.starts_with(sha))
-    {
-        return Err(format!(
-            "reference Bun is not built from source submodule {expected}: {:?}",
-            revision.trim()
-        ));
-    }
-    Ok(())
 }
 
 fn require_file(path: &Path, label: &str) -> Result<(), String> {

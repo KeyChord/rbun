@@ -12,15 +12,21 @@ embeddable by rbun. Applied to the generated Bun `dist/` by
 | File | Edit | Why |
 | --- | --- | --- |
 | `src/runtime/lib.rs` | Insert `pub(crate) mod embed;` after `pub(crate) mod dispatch;` (`mod_item`). | Mounts the C ABI module below in the runtime crate. |
-| `src/jsc/ModuleLoader.rs` | In `could_be_plugin` (`function_item`), replace the `index_of_char_usize(specifier, b':')` gate with "not absolute and not relative". | Upstream only forwards `ns:` specifiers (and specifiers with a file extension) to runtime `onResolve` plugins; rbun's `Resolver` (rquickjs semantics) must see bare names like `chord`. Hooks return `undefined` for names they don't own and Bun's resolver takes over. |
-| `src/jsc/bindings/ZigGlobalObject.cpp` | In `GlobalObject::moduleLoaderCreateImportMetaProperties` (`function_definition`), hand the freshly created `import.meta` to an `extern "C"` callback after upstream's module-graph setup and before returning it. | JSC caches whatever that hook returns as the module's `import.meta` and exposes no public getter for it afterwards, so this is the only point at which an embedder can attach its own properties to a module's real `import.meta`. Gives rbun rquickjs' `Module::meta` capability without patching JSC internals. All three Bun method tables (and Bake, via `INHERIT_HOOK_METHOD`) route to this one body. |
-| `files/src/runtime/embed.rs` (new) | `bun_embed_*` extern "C" surface: process and default CLI-context init, per-thread VM creation (holding the JSC API lock), the native `bun:test` VM and per-file runner, one-shot entrypoint configuration, eval, and process finish, the internal `Bun.WebView` child mode, event-loop ticking, promise status/result helpers, module-registry eviction, GC, the `import.meta` callback setter, last-error. | The surface `rbun::ffi` links against. |
-| `files/scripts/embed-dylib.ts` (new) | Relinks the executable's link edge, including Rust `.rlib` archives, as `libbun_embed.dylib` exporting `bun_embed_*`, the JavaScriptCore C API and Bun's `symbols.txt`. Uses the matching `llvm-nm` for WebKit LTO symbols. | The artifact rbun loads (`packages/com/github/oven-sh/bun/dist/build/release/libbun_embed.dylib`). |
+| `src/runtime/cli/test_command.rs` | Mount `test_command_embed.rs` as a child module, and re-export what `embed.rs` needs from it. | The `bun:test` runner's reporter and its way to run a file are private to that module. |
+| `src/jsc/bindings/ZigGlobalObject.cpp` | In `GlobalObject::moduleLoaderCreateImportMetaProperties` (`function_definition`), hand the freshly created `import.meta` to an `extern "C"` callback after upstream's module-graph setup and before returning it. | JSC caches whatever that hook returns as the module's `import.meta` and exposes no public getter for it afterwards, so this is the only point at which an embedder can attach its own properties to a module's real `import.meta`. All three Bun method tables (and Bake, via `INHERIT_HOOK_METHOD`) route to this one body. |
+| `src/jsc/bindings/MimallocOverrideDarwin.cpp` | Make `BUN_CALLED_FROM_EXECUTABLE` false. | The executable replaces `malloc` and `free` for the whole process. A library must leave the allocator of its host alone. |
+| `files/src/runtime/embed.rs` (new) | The half of the `bun_embed_*` functions that is about the VM: process init, per-thread VM creation (holding the JSC API lock), the event loop (tick, wait, wake up from another thread), error reporting, module sources and resolution, the `import.meta` callback, eval, the native `bun:test` VM, one-shot programs, and the internal `Bun.WebView` child mode. | The surface `rbun::ffi` links against. |
+| `files/src/runtime/cli/test_command_embed.rs` (new) | Creates the reporter, runs one file, returns its counters. | See `test_command.rs` above. |
+| `files/src/jsc/bindings/RbunEmbed.cpp` (new) | The half that is about values: host functions and class instances that own Rust data, calls, properties, strings, JSON, promises, buffers, and marking the values that Rust holds. | JSC's public C API takes a lock for every call, converts every string to UTF-16, cannot attach data to a function, drops failed writes, and protects values one by one. |
+| `files/scripts/embed-dylib.ts` (new) | Asks Bun's build for the link step of the executable, builds its inputs, and links them as `libbun_embed.dylib` instead, exporting `bun_embed_*`, the JavaScriptCore C API and Bun's `symbols.txt`. Aliases `_mh_execute_header`, by which Bun finds its own image, to the header of the library. | The artifact rbun loads (`packages/com/github/oven-sh/bun/dist/build/release/libbun_embed.dylib`). |
+
+`embed.rs` has an `ABI_VERSION`, which `rbun::ffi` repeats. Increase both when a
+function changes.
 
 Each transform is routed by a content signature (`pub(crate) mod dispatch;` +
-`pub(crate) mod hw_exports;` for the crate root, `fn could_be_plugin(` for the
-module loader, `GlobalObject::moduleLoaderCreateImportMetaProperties` for the
-`import.meta` hook) so the same codemod serves the real files and the fixtures.
+`pub(crate) mod hw_exports;` for the crate root,
+`GlobalObject::moduleLoaderCreateImportMetaProperties` for the `import.meta` hook,
+and so on) so the same codemod serves the real files and the fixtures.
 Re-running over an already patched file is a no-op (`[rbun patch]` markers).
 
 ## Tests
@@ -37,7 +43,7 @@ bunx codemod jssg test -l rust ./codemod.ts ./@fixtures
 bunx codemod jssg test -l cpp  ./codemod.ts ./@fixtures-cpp
 ```
 
-Rust fixtures: `runtime-lib` (crate root), `transpiler` (the `could_be_plugin`
-pre-filter from `src/jsc/ModuleLoader.rs`), and
-`idempotent` (an already patched input must come out unchanged).
-C++ fixtures: `import-meta` (the hook) and `idempotent`.
+Rust fixtures: `runtime-lib` (crate root), `test-command` (the mount of
+`test_command_embed.rs`), and `idempotent` (an already patched input must come out
+unchanged). C++ fixtures: `import-meta` (the hook), `darwin-allocator`, and
+`idempotent`.

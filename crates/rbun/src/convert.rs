@@ -1,5 +1,5 @@
-//! Extra conversions, mirroring `rquickjs::convert`: [`Undefined`], [`Null`],
-//! [`Coerced`], dates, collections, tuples and [`IteratorJs::collect_js`].
+//! Conversions of collections, tuples, dates and smart pointers, and conversions
+//! with coercion ([`Coerced`]).
 
 use core::ops::Deref;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use crate::atom::{FromAtom, IntoAtom};
+use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::runtime::Ctx;
 use crate::value::{Array, FromJs, IntoJs, Object, Value};
 
-/// The `undefined` value.
+/// `undefined`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Undefined;
 
@@ -29,7 +29,7 @@ impl<'js> FromJs<'js> for Undefined {
     }
 }
 
-/// The `null` value.
+/// `null`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Null;
 
@@ -44,8 +44,10 @@ impl<'js> FromJs<'js> for Null {
     }
 }
 
-/// Convert with JavaScript coercion (`String(v)`, `Number(v)`, `Boolean(v)`)
-/// instead of strict type matching.
+// ─── Coercion ────────────────────────────────────────────────────────────
+
+/// Converts any value the way JavaScript does: `String(value)`, `Number(value)` or
+/// `Boolean(value)`. That can run script, and what the script throws is an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Coerced<T>(pub T);
 
@@ -65,94 +67,56 @@ impl<T> From<T> for Coerced<T> {
         Coerced(value)
     }
 }
-
-impl<'js> FromJs<'js> for Coerced<std::string::String> {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Ok(Coerced(value.to_string_lossy()))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<crate::String<'js>> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Ok(Coerced(crate::String::from_str(*ctx, &value.to_string_lossy())?))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<bool> {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        // SAFETY: live value.
-        Ok(Coerced(unsafe { ffi::JSValueToBoolean(value.ctx().raw(), value.as_raw()) }))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<f64> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToNumber(ctx.raw(), value.as_raw(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(Coerced(n))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<i32> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToInt32(ctx.raw(), value.as_raw(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(Coerced(n))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<i64> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToInt64(ctx.raw(), value.as_raw(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(Coerced(n))
-    }
-}
-impl<'js> FromJs<'js> for Coerced<u64> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live value.
-        let n = unsafe { ffi::JSValueToUInt64(ctx.raw(), value.as_raw(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        Ok(Coerced(n))
-    }
-}
-impl<'js, T> IntoJs<'js> for Coerced<T>
-where
-    T: IntoJs<'js>,
-{
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Coerced<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         self.0.into_js(ctx)
     }
 }
+impl<'js> FromJs<'js> for Coerced<crate::String<'js>> {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        value.coerce_to_string().map(Coerced)
+    }
+}
+impl<'js> FromJs<'js> for Coerced<std::string::String> {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        value.coerce_to_string()?.to_string().map(Coerced)
+    }
+}
+impl<'js> FromJs<'js> for Coerced<bool> {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        // SAFETY: a live context and value.
+        Ok(Coerced(unsafe { ffi::JSValueToBoolean(ctx.global(), value.raw()) }))
+    }
+}
+macro_rules! coerce_number {
+    ($($t:ty => $convert:ident,)*) => {$(
+        impl<'js> FromJs<'js> for Coerced<$t> {
+            fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+                // SAFETY: a live context and value.
+                ctx.check(|exception| unsafe { ffi::$convert(ctx.global(), value.raw(), exception) }).map(Coerced)
+            }
+        }
+    )*};
+}
+coerce_number! {
+    f64 => JSValueToNumber,
+    i32 => JSValueToInt32,
+    i64 => JSValueToInt64,
+    u64 => JSValueToUInt64,
+}
 
 // ─── Dates ───────────────────────────────────────────────────────────────
 
+/// A `Date`, which has a precision of one millisecond.
 impl<'js> IntoJs<'js> for SystemTime {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let millis: f64 = match self.duration_since(SystemTime::UNIX_EPOCH) {
-            Ok(d) => d.as_millis() as f64,
-            Err(e) => -(e.duration().as_millis() as f64),
+        let millis = match self.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(after) => after.as_millis() as f64,
+            Err(before) => -(before.duration().as_millis() as f64),
         };
-        let arg = Value::new_number(*ctx, millis);
-        let args = [arg.as_raw()];
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context; args live.
-        let raw = unsafe { ffi::JSObjectMakeDate(ctx.raw(), 1, args.as_ptr(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh object.
-        Ok(unsafe { Value::from_raw(*ctx, raw as ffi::JSValueRef) })
+        let millis = Value::new_number(*ctx, millis).raw();
+        // SAFETY: a live context and one argument.
+        ctx.check_value(|exception| unsafe { ffi::JSObjectMakeDate(ctx.global(), 1, &millis, exception) })
     }
 }
 
@@ -161,17 +125,17 @@ impl<'js> FromJs<'js> for SystemTime {
         if !value.is_date() {
             return Err(Error::new_from_js(value.type_name(), "SystemTime"));
         }
-        let millis: f64 = Coerced::<f64>::from_js(ctx, value)?.0;
+        let Coerced(millis) = Coerced::<f64>::from_js(ctx, value)?;
         if millis.is_nan() {
-            return Err(Error::new_from_js_message("Date", "SystemTime", "Invalid Date"));
+            return Err(Error::new_from_js_message("Date", "SystemTime", "the date is invalid"));
         }
-        if millis >= 0.0 {
-            Ok(SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64))
+        let distance = Duration::from_millis(millis.abs() as u64);
+        let time = if millis >= 0.0 {
+            SystemTime::UNIX_EPOCH.checked_add(distance)
         } else {
-            SystemTime::UNIX_EPOCH
-                .checked_sub(Duration::from_millis((-millis) as u64))
-                .ok_or_else(|| Error::new_from_js_message("Date", "SystemTime", "Timestamp too small"))
-        }
+            SystemTime::UNIX_EPOCH.checked_sub(distance)
+        };
+        time.ok_or_else(|| Error::new_from_js_message("Date", "SystemTime", "the date is out of range"))
     }
 }
 
@@ -182,120 +146,89 @@ impl<'js, T: IntoJs<'js>> IntoJs<'js> for Box<T> {
         (*self).into_js(ctx)
     }
 }
-impl<'js, T: FromJs<'js>> FromJs<'js> for Box<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        T::from_js(ctx, value).map(Box::new)
-    }
-}
 impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for Rc<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        (*self).clone().into_js(ctx)
-    }
-}
-impl<'js, T: FromJs<'js>> FromJs<'js> for Rc<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        T::from_js(ctx, value).map(Rc::new)
+        Rc::unwrap_or_clone(self).into_js(ctx)
     }
 }
 impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for Arc<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        (*self).clone().into_js(ctx)
+        Arc::unwrap_or_clone(self).into_js(ctx)
     }
 }
-impl<'js, T: FromJs<'js>> FromJs<'js> for Arc<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        T::from_js(ctx, value).map(Arc::new)
-    }
+
+macro_rules! from_js_wrapped {
+    ($($t:ident)*) => {$(
+        impl<'js, T: FromJs<'js>> FromJs<'js> for $t<T> {
+            fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+                T::from_js(ctx, value).map($t::new)
+            }
+        }
+    )*};
 }
-impl<'js, T: FromJs<'js>> FromJs<'js> for Mutex<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        T::from_js(ctx, value).map(Mutex::new)
-    }
-}
-impl<'js, T: FromJs<'js>> FromJs<'js> for RwLock<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        T::from_js(ctx, value).map(RwLock::new)
-    }
-}
+from_js_wrapped!(Box Rc Arc Mutex RwLock);
+
+// ─── Collections ─────────────────────────────────────────────────────────
+
 impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for &[T] {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.iter().cloned().collect_js::<Array<'js>>(ctx).map(Array::into_value)
+        self.iter().cloned().collect_js(ctx)
     }
 }
 impl<'js, T: IntoJs<'js>, const N: usize> IntoJs<'js> for [T; N] {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.into_iter().collect_js::<Array<'js>>(ctx).map(Array::into_value)
+        self.into_iter().collect_js(ctx)
     }
 }
 
-// ─── Collections ─────────────────────────────────────────────────────────
-
-macro_rules! into_js_seq {
-    ($($t:ident),*) => {$(
-        impl<'js, T: IntoJs<'js>> IntoJs<'js> for $t<T> {
+macro_rules! array_collection {
+    ($([$($into:tt)*] [$($from:tt)*] $t:ty;)*) => {$(
+        impl<'js, T: IntoJs<'js>, $($into)*> IntoJs<'js> for $t {
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                self.into_iter().collect_js::<Array<'js>>(ctx).map(Array::into_value)
+                self.into_iter().collect_js(ctx)
             }
         }
-        impl<'js, T: FromJs<'js>> FromJs<'js> for $t<T> {
+        impl<'js, T: FromJs<'js> $($from)*> FromJs<'js> for $t {
             fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
                 Array::from_js(ctx, value)?.iter().collect()
             }
         }
     )*};
 }
-into_js_seq!(Vec, VecDeque, LinkedList);
-
-impl<'js, T: IntoJs<'js>, S> IntoJs<'js> for HashSet<T, S> {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.into_iter().collect_js::<Array<'js>>(ctx).map(Array::into_value)
-    }
-}
-impl<'js, T: FromJs<'js> + Eq + Hash, S: BuildHasher + Default> FromJs<'js> for HashSet<T, S> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Array::from_js(ctx, value)?.iter().collect()
-    }
-}
-impl<'js, T: IntoJs<'js>> IntoJs<'js> for BTreeSet<T> {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.into_iter().collect_js::<Array<'js>>(ctx).map(Array::into_value)
-    }
-}
-impl<'js, T: FromJs<'js> + Ord> FromJs<'js> for BTreeSet<T> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Array::from_js(ctx, value)?.iter().collect()
-    }
-}
-impl<'js, K: IntoAtom<'js>, V: IntoJs<'js>, S> IntoJs<'js> for HashMap<K, V, S> {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.into_iter().collect_js::<Object<'js>>(ctx).map(Object::into_value)
-    }
-}
-impl<'js, K: FromAtom<'js> + Eq + Hash, V: FromJs<'js>, S: BuildHasher + Default> FromJs<'js> for HashMap<K, V, S> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Object::from_js(ctx, value)?.props::<K, V>().collect()
-    }
-}
-impl<'js, K: IntoAtom<'js>, V: IntoJs<'js>> IntoJs<'js> for BTreeMap<K, V> {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.into_iter().collect_js::<Object<'js>>(ctx).map(Object::into_value)
-    }
-}
-impl<'js, K: FromAtom<'js> + Ord, V: FromJs<'js>> FromJs<'js> for BTreeMap<K, V> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Object::from_js(ctx, value)?.props::<K, V>().collect()
-    }
+array_collection! {
+    [] [] Vec<T>;
+    [] [] VecDeque<T>;
+    [] [] LinkedList<T>;
+    [] [+ Ord] BTreeSet<T>;
+    [S] [+ Eq + Hash, S: BuildHasher + Default] HashSet<T, S>;
 }
 
-// ─── Tuples ──────────────────────────────────────────────────────────────
+macro_rules! object_collection {
+    ($([$($into:tt)*] [$($from:tt)*] $t:ty;)*) => {$(
+        impl<'js, K: IntoAtom<'js>, V: IntoJs<'js>, $($into)*> IntoJs<'js> for $t {
+            fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                self.into_iter().collect_js::<Object<'js>>(ctx).map(Object::into_value)
+            }
+        }
+        impl<'js, V: FromJs<'js>, K: FromAtom<'js> $($from)*> FromJs<'js> for $t {
+            fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+                Object::from_js(ctx, value)?.props().collect()
+            }
+        }
+    )*};
+}
+object_collection! {
+    [] [+ Ord] BTreeMap<K, V>;
+    [S] [+ Eq + Hash, S: BuildHasher + Default] HashMap<K, V, S>;
+}
 
+/// A tuple is an array. From an array with fewer items, the missing ones are
+/// `undefined`.
 macro_rules! tuple_conversions {
     ($($t:ident $i:tt),+) => {
         impl<'js, $($t: IntoJs<'js>),+> IntoJs<'js> for ($($t,)+) {
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-                let array = Array::new(*ctx)?;
-                $(array.set($i, self.$i)?;)+
-                Ok(array.into_value())
+                Array::from_values(*ctx, &[$(self.$i.into_js(ctx)?),+]).map(Array::into_value)
             }
         }
         impl<'js, $($t: FromJs<'js>),+> FromJs<'js> for ($($t,)+) {
@@ -317,31 +250,35 @@ tuple_conversions!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 // ─── collect_js ──────────────────────────────────────────────────────────
 
-/// Build a JavaScript value from an iterator (`Array` from items, `Object`
-/// from `(key, value)` pairs).
+/// What [`IteratorJs::collect_js`] can make from items of type `A`.
 pub trait FromIteratorJs<'js, A>: Sized {
-    type Item;
     fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
     where
         T: IntoIterator<Item = A>;
 }
 
 impl<'js, A: IntoJs<'js>> FromIteratorJs<'js, A> for Array<'js> {
-    type Item = Value<'js>;
     fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
     where
         T: IntoIterator<Item = A>,
     {
-        let array = Array::new(*ctx)?;
-        for (i, item) in iter.into_iter().enumerate() {
-            array.set(i, item)?;
-        }
-        Ok(array)
+        let values = iter.into_iter().map(|item| item.into_js(ctx)).collect::<Result<Vec<_>>>()?;
+        Array::from_values(*ctx, &values)
     }
 }
 
+/// The array.
+impl<'js, A: IntoJs<'js>> FromIteratorJs<'js, A> for Value<'js> {
+    fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
+    where
+        T: IntoIterator<Item = A>,
+    {
+        Array::from_iter_js(ctx, iter).map(Array::into_value)
+    }
+}
+
+/// From pairs of a key and a value.
 impl<'js, K: IntoAtom<'js>, V: IntoJs<'js>> FromIteratorJs<'js, (K, V)> for Object<'js> {
-    type Item = (crate::atom::Atom<'js>, Value<'js>);
     fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
     where
         T: IntoIterator<Item = (K, V)>,
@@ -354,17 +291,7 @@ impl<'js, K: IntoAtom<'js>, V: IntoJs<'js>> FromIteratorJs<'js, (K, V)> for Obje
     }
 }
 
-impl<'js, A: IntoJs<'js>> FromIteratorJs<'js, A> for Value<'js> {
-    type Item = Value<'js>;
-    fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
-    where
-        T: IntoIterator<Item = A>,
-    {
-        Array::from_iter_js(ctx, iter).map(Array::into_value)
-    }
-}
-
-/// `iter.collect_js::<Array>(&ctx)` / `collect_js::<Object>(&ctx)`.
+/// Collects an iterator into an [`Array`], or one of pairs into an [`Object`].
 pub trait IteratorJs<'js, A>: Iterator<Item = A> + Sized {
     fn collect_js<B: FromIteratorJs<'js, A>>(self, ctx: &Ctx<'js>) -> Result<B> {
         B::from_iter_js(ctx, self)

@@ -1,25 +1,26 @@
-//! Serde ⇄ JavaScript, mirroring `rquickjs_serde::{to_value, from_value}`.
-//! Goes through JSON, which is also the representation rquickjs-serde
-//! produces for JSON-representable data.
+//! Convert between JavaScript values and types that implement serde's traits.
+//!
+//! This goes through JSON. So `undefined`, functions and symbols in an object are
+//! left out, as `JSON.stringify` does, and a `u64` above 2^53 loses precision.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::runtime::Ctx;
 use crate::value::Value;
 
 pub fn to_value<'js, T: Serialize>(ctx: Ctx<'js>, value: T) -> Result<Value<'js>> {
-    let json = serde_json::to_string(&value)?;
-    if json == "null" {
-        return Ok(Value::new_null(ctx));
-    }
-    ctx.json_parse(json)
+    ctx.json_parse(serde_json::to_vec(&value)?)
 }
 
+/// `undefined` converts to what `null` does.
 pub fn from_value<'js, T: DeserializeOwned>(value: Value<'js>) -> Result<T> {
-    let json = value
-        .to_json()?
-        .ok_or_else(|| Error::new_from_js(value.type_name(), core::any::type_name::<T>()))?;
-    Ok(serde_json::from_str(&json)?)
+    match value.to_json()? {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None if value.is_undefined() => {
+            T::deserialize(serde_json::Value::Null).map_err(|_| Error::new_from_js("undefined", core::any::type_name::<T>()))
+        }
+        None => Err(Error::new_from_js(value.type_name(), core::any::type_name::<T>())),
+    }
 }

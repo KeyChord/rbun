@@ -93,7 +93,7 @@ fn promised() {
 
             function.call::<_,Promise>((promised,)).unwrap().into_future::<()>().await.unwrap();
 
-            let ctx_clone = ctx.clone();
+            let ctx_clone = ctx;
             let promised = Promised::from(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 rbun::Result::<()>::Err(Exception::throw_message(&ctx_clone, "some_message"))
@@ -194,8 +194,6 @@ fn different_context() {
             let v: Object = ctx.eval("({ a: 1 })").unwrap();
             Persistent::save(&ctx, v)
         });
-
-        std::mem::drop(ctx1);
 
         ctx2.with(|ctx| {
             let obj: Object = persistent_v.clone().restore(&ctx).unwrap();
@@ -326,13 +324,13 @@ async_test_case!(recursive_spawn => (_rt, ctx) {
     use tokio::sync::oneshot;
 
     async_with!(&ctx => |ctx|{
-        let ctx_clone = ctx.clone();
+        let ctx_clone = ctx;
         let (tx,rx) = oneshot::channel::<()>();
         let (tx2,rx2) = oneshot::channel::<()>();
         ctx.spawn(async move {
             tokio::task::yield_now().await;
 
-            let ctx = ctx_clone.clone();
+            let ctx = ctx_clone;
 
             ctx_clone.spawn(async move {
                 tokio::task::yield_now().await;
@@ -391,7 +389,6 @@ async_test_case!(recursive_spawn_from_script => (rt, ctx) {
             let options = EvalOptions{
                 promise: true,
                 strict: false,
-                ..EvalOptions::default()
             };
 
             ctx.eval_with_options(SCRIPT, options)?
@@ -421,7 +418,7 @@ async_test_case!(recursive_spawn_from_script => (rt, ctx) {
 fn base_async_context() {
     block_on(|| async {
         let rt = AsyncRuntime::new().unwrap();
-        let ctx = AsyncContext::builder().build_async(&rt).await.unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
         async_with!(&ctx => |ctx|{
             ctx.globals();
         })
@@ -435,7 +432,7 @@ fn async_clone_ctx() {
         let rt = AsyncRuntime::new().unwrap();
         let ctx = AsyncContext::full(&rt).await.unwrap();
 
-        let ctx_clone = ctx.clone();
+        let ctx_clone = ctx;
 
         ctx.with(|ctx| {
             let val: i32 = ctx.eval(r#"1+1"#).unwrap();
@@ -456,4 +453,150 @@ fn async_clone_ctx() {
 fn test_with_helper() {
     let n: i32 = test_with(|ctx| ctx.eval("40 + 2").unwrap());
     assert_eq!(n, 42);
+}
+
+// ─── rbun's own ───
+
+/// A promise that nothing can settle any more is an error, not a hang.
+#[test]
+fn finish_a_promise_that_never_settles() {
+    test_with(|ctx| {
+        let promise: Promise = ctx.eval("new Promise(() => {})").unwrap();
+        assert!(matches!(promise.finish::<()>(), Err(rbun::Error::WouldBlock)));
+    })
+}
+
+/// Nor does a future help that itself waits for such a promise.
+#[test]
+fn finish_when_only_futures_wait_for_promises() {
+    test_with(|ctx| {
+        let (inner, resolve, _) = Promise::new(&ctx).unwrap();
+        let outer = Promised(async move { inner.into_future::<i32>().await.unwrap() });
+        let outer: Promise = ctx.eval::<Function, _>("(promise) => promise").unwrap().call((outer,)).unwrap();
+        assert!(matches!(outer.finish::<i32>(), Err(rbun::Error::WouldBlock)));
+        ctx.run_until_idle();
+        resolve.call::<_, ()>((42,)).unwrap();
+        assert_eq!(outer.finish::<i32>().unwrap(), 42);
+    })
+}
+
+/// Script settles the promise while nothing drives the loop.
+#[test]
+fn a_settled_promise_wakes_an_executor_of_its_own() {
+    struct Flag(AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    test_with(|ctx| {
+        let (promise, resolve, _) = Promise::new(&ctx).unwrap();
+        let mut future = std::pin::pin!(promise.into_future::<i32>());
+        let woken = Arc::new(Flag(AtomicBool::new(true)));
+        let waker = woken.clone().into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        while woken.0.swap(false, Ordering::SeqCst) {
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+        }
+        resolve.call::<_, ()>((5,)).unwrap();
+        assert!(woken.0.load(Ordering::SeqCst));
+        assert!(matches!(future.poll(&mut cx), std::task::Poll::Ready(Ok(5))));
+    })
+}
+
+/// `finish` also runs the futures that the promise waits for.
+#[test]
+fn finish_waits_for_host_futures() {
+    test_with(|ctx| {
+        let (tx, rx) = tokio::sync::oneshot::channel::<i32>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            tx.send(42).unwrap();
+        });
+        let promised = Promised(async move { rx.await.unwrap() });
+        let double: Function = ctx.eval("async (value) => (await value) * 2").unwrap();
+        let promise: Promise = double.call((promised,)).unwrap();
+        assert_eq!(promise.finish::<i32>().unwrap(), 84);
+    })
+}
+
+/// An executor that knows nothing of Bun can wait for a promise too.
+#[test]
+fn a_promise_drives_the_loop_without_async_with() {
+    test_with(|ctx| {
+        let promise: Promise = ctx.eval("new Promise((resolve) => setTimeout(resolve, 20, 'done'))").unwrap();
+        let tokio = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(tokio.block_on(promise.into_future::<String>()).unwrap(), "done");
+    })
+}
+
+/// A future that panics is gone afterwards. The others go on.
+#[test]
+fn a_panic_in_a_spawned_future_leaves_the_others() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        rt.with(|ctx| {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            ctx.spawn(async { panic!("from a spawned future") });
+            let finished = finished.clone();
+            ctx.spawn(async move {
+                rx.await.unwrap();
+                finished.store(true, Ordering::SeqCst);
+            });
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.run_until_idle())).unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"from a spawned future"));
+            tx.send(()).unwrap();
+            ctx.run_until_idle();
+        });
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(!rt.is_job_pending());
+    })
+}
+
+/// `idle` does not wait for a future whose tokio runtime is gone, and its waker too.
+#[test]
+fn a_future_that_nothing_can_wake() {
+    // In one go, because other tests use the same thread and leave timers behind.
+    js_thread(|| {
+        for _ in 0..2 {
+            let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            tokio.block_on(async {
+                let rt = AsyncRuntime::new().unwrap();
+                let ctx = AsyncContext::full(&rt).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), rt.idle()).await.unwrap();
+                async_with!(ctx => |ctx| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    ctx.spawn(async move {
+                        tx.send(()).unwrap();
+                        loop {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    rx.await.unwrap();
+                })
+                .await;
+            });
+        }
+        assert!(!Runtime::new().unwrap().is_job_pending());
+    });
+}
+
+/// The modules that `eval_promise` makes are not kept.
+#[test]
+fn eval_promise_leaves_nothing_behind() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.with(|ctx| {
+            let run = |source: String| ctx.eval_promise(source).unwrap().finish::<Object>().unwrap();
+            assert_eq!(run("export const a = await Promise.resolve(1)".into()).get::<_, i32>("a").unwrap(), 1);
+            ctx.run_gc();
+            let before = rt.handle_count();
+            for i in 0..50 {
+                run(format!("export default {i}"));
+            }
+            ctx.run_gc();
+            assert!(rt.handle_count() <= before + 5, "{before} -> {}", rt.handle_count());
+        })
+    })
 }

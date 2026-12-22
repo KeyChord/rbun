@@ -1,11 +1,11 @@
 # @keychord/rbun
 
 The prebuilt `libbun_embed.dylib` for [rbun](https://github.com/KeyChord/rbun),
-bundling **Bun 1.4.5** (`a7733435cf40429e3b35c36072769df2052b80f1`).
+bundling **Bun 1.5.0** (`9749a871ac9f4fec0bc51eea60116890314e5e37`).
 Requires Apple Silicon and macOS 13 or newer.
 
 ```sh
-npm install @keychord/rbun@0.2.0
+npm install @keychord/rbun@0.3.0
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 cargo build
 ```
@@ -13,7 +13,7 @@ cargo build
 Alternatively, install the same tarball directly from the GitHub release:
 
 ```sh
-npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-a7733435cf40/keychord-rbun-0.2.0.tgz
+npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f/keychord-rbun-0.3.0.tgz
 ```
 
 Add the Rust `rbun` crate separately from a checkout of the repository. See the

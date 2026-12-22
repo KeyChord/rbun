@@ -1,143 +1,199 @@
-//! `ArrayBuffer` and typed arrays, mirroring `rquickjs::{ArrayBuffer, TypedArray}`.
+//! `ArrayBuffer`s and typed arrays.
 
+use core::ffi::c_void;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicU8, Ordering};
 
+use crate::ctx::Ctx;
 use crate::error::{AsSliceError, Error, Result};
-use crate::ffi;
-use crate::runtime::Ctx;
+use crate::ffi::{self, BufferKind, typed_array};
+use crate::heap::{Kind, Trace, Tracer};
+use crate::runtime::JsLifetime;
 use crate::value::{FromJs, IntoJs, Object, Value};
 
-/// Element types of typed arrays.
-pub trait TypedArrayItem: Copy + 'static {
+mod sealed {
+    pub trait Sealed: Copy + Send + 'static {
+        const ARRAY_TYPE: u32;
+        const KIND: crate::ffi::BufferKind;
+    }
+}
+
+/// The numbers that a typed array can hold.
+pub trait TypedArrayItem: sealed::Sealed {
+    /// The name of the class of arrays of these.
     const CLASS_NAME: &'static str;
-    const ARRAY_TYPE: ffi::JSTypedArrayType;
 }
 
 macro_rules! typed_array_item {
-    ($($t:ty => $name:literal, $ty:ident);* $(;)?) => {$(
+    ($($t:ty => $name:literal, $ty:ident, $kind:ident;)*) => {$(
+        impl sealed::Sealed for $t {
+            const ARRAY_TYPE: u32 = typed_array::$ty;
+            const KIND: BufferKind = BufferKind::$kind;
+        }
         impl TypedArrayItem for $t {
             const CLASS_NAME: &'static str = $name;
-            const ARRAY_TYPE: ffi::JSTypedArrayType = ffi::$ty;
         }
     )*};
 }
 typed_array_item! {
-    i8 => "Int8Array", kJSTypedArrayTypeInt8Array;
-    u8 => "Uint8Array", kJSTypedArrayTypeUint8Array;
-    i16 => "Int16Array", kJSTypedArrayTypeInt16Array;
-    u16 => "Uint16Array", kJSTypedArrayTypeUint16Array;
-    i32 => "Int32Array", kJSTypedArrayTypeInt32Array;
-    u32 => "Uint32Array", kJSTypedArrayTypeUint32Array;
-    i64 => "BigInt64Array", kJSTypedArrayTypeBigInt64Array;
-    u64 => "BigUint64Array", kJSTypedArrayTypeBigUint64Array;
-    f32 => "Float32Array", kJSTypedArrayTypeFloat32Array;
-    f64 => "Float64Array", kJSTypedArrayTypeFloat64Array;
+    i8 => "Int8Array", INT8, Int8;
+    u8 => "Uint8Array", UINT8, Uint8;
+    i16 => "Int16Array", INT16, Int16;
+    u16 => "Uint16Array", UINT16, Uint16;
+    i32 => "Int32Array", INT32, Int32;
+    u32 => "Uint32Array", UINT32, Uint32;
+    i64 => "BigInt64Array", BIG_INT64, BigInt64;
+    u64 => "BigUint64Array", BIG_UINT64, BigUint64;
+    f32 => "Float32Array", FLOAT32, Float32;
+    f64 => "Float64Array", FLOAT64, Float64;
 }
 
-unsafe extern "C" fn free_buffer(bytes: *mut core::ffi::c_void, context: *mut core::ffi::c_void) {
-    let len = context as usize;
-    // SAFETY: allocated by `Vec::with_capacity(len)` + `into_raw_parts` below.
-    drop(unsafe { Vec::from_raw_parts(bytes.cast::<u8>(), len, len) });
+/// Where the bytes of a buffer or view are until script runs again.
+fn buffer_bytes(value: &Value<'_>) -> ffi::BufferBytes {
+    let mut bytes =
+        ffi::BufferBytes { data: core::ptr::null_mut(), byte_length: 0, kind: BufferKind::None, detached: false, shared: false };
+    // SAFETY: a live value and a valid out pointer.
+    unsafe { ffi::bun_embed_buffer_bytes(value.raw(), &mut bytes) };
+    bytes
 }
 
-fn raw_typed_array_type(value: &Value<'_>) -> ffi::JSTypedArrayType {
-    let mut exception: ffi::JSValueRef = core::ptr::null();
-    // SAFETY: live value.
-    let ty = unsafe { ffi::JSValueGetTypedArrayType(value.ctx().raw(), value.as_raw(), &mut exception) };
-    if !exception.is_null() {
-        let _ = value.ctx().throw_raw(exception);
-        let _ = value.ctx().catch();
-        return ffi::kJSTypedArrayTypeNone;
+fn copy_items<T: TypedArrayItem>(value: &Value<'_>) -> Result<Vec<T>> {
+    let bytes = buffer_bytes(value);
+    if bytes.detached {
+        return Err(AsSliceError::Detached.into());
     }
-    ty
+    let length = bytes.byte_length / size_of::<T>();
+    if length * size_of::<T>() != bytes.byte_length {
+        return Err(AsSliceError::InvalidAlignment.into());
+    }
+    let mut items = Vec::<T>::with_capacity(length);
+    if length == 0 {
+        return Ok(items);
+    }
+    let (from, to) = (bytes.data.cast::<u8>(), items.as_mut_ptr().cast::<u8>());
+    // SAFETY: `from` has that many bytes until script runs, which cannot be before the
+    // end of this block, and `to` has room for them. Any bits are a valid `T`. Other
+    // threads may write to a shared buffer, so each read of one is atomic.
+    unsafe {
+        if bytes.shared {
+            for index in 0..bytes.byte_length {
+                to.add(index).write(AtomicU8::from_ptr(from.add(index)).load(Ordering::Relaxed));
+            }
+        } else {
+            to.copy_from_nonoverlapping(from, bytes.byte_length);
+        }
+        items.set_len(length);
+    }
+    Ok(items)
+}
+
+/// `None` if the buffer is detached.
+///
+/// # Safety
+/// See [`ArrayBuffer::as_bytes`].
+unsafe fn borrow_bytes<'a>(value: &'a Value<'_>) -> Option<&'a [u8]> {
+    let bytes = buffer_bytes(value);
+    if bytes.detached {
+        return None;
+    }
+    if bytes.byte_length == 0 {
+        return Some(&[]);
+    }
+    // SAFETY: from the caller, and `value` keeps the buffer alive.
+    Some(unsafe { core::slice::from_raw_parts(bytes.data.cast(), bytes.byte_length) })
+}
+
+fn slice_of<T: TypedArrayItem>(bytes: Option<&[u8]>) -> Result<&[T]> {
+    let bytes = bytes.ok_or(AsSliceError::Detached)?;
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
+    // SAFETY: any bits are a valid `T`.
+    let (before, items, after) = unsafe { bytes.align_to::<T>() };
+    if before.is_empty() && after.is_empty() { Ok(items) } else { Err(AsSliceError::InvalidAlignment.into()) }
 }
 
 // ─── ArrayBuffer ─────────────────────────────────────────────────────────
 
+/// An `ArrayBuffer`.
 #[repr(transparent)]
 #[derive(Clone)]
 pub struct ArrayBuffer<'js>(pub(crate) Object<'js>);
 
 impl<'js> ArrayBuffer<'js> {
-    /// Copy `src` into a new `ArrayBuffer`.
-    pub fn new<T: Copy>(ctx: Ctx<'js>, src: impl AsRef<[T]>) -> Result<Self> {
-        let src = src.as_ref();
-        let byte_len = core::mem::size_of_val(src);
-        // SAFETY: `T: Copy` — reinterpreting its bytes is sound.
-        let bytes = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) };
-        Self::new_copy(ctx, bytes)
+    /// An `ArrayBuffer` that takes over the memory of `items`, if that is a `Vec`.
+    /// Slices and arrays are copied.
+    pub fn new<T: TypedArrayItem>(ctx: Ctx<'js>, items: impl Into<Vec<T>>) -> Result<Self> {
+        unsafe extern "C" fn free<T>(_bytes: *mut c_void, items: *mut c_void) {
+            // SAFETY: the box from below, which the buffer owned.
+            drop(unsafe { Box::from_raw(items.cast::<Vec<T>>()) });
+        }
+        let mut items: Box<Vec<T>> = Box::new(items.into());
+        let (bytes, byte_length) = (items.as_mut_ptr(), size_of_val(items.as_slice()));
+        // SAFETY: a live context. The buffer owns the memory from here on, also if
+        // the call fails, and may free it on any thread: `T` is a number.
+        ctx.check_value(|exception| unsafe {
+            ffi::JSObjectMakeArrayBufferWithBytesNoCopy(
+                ctx.global(),
+                bytes.cast(),
+                byte_length,
+                Some(free::<T>),
+                Box::into_raw(items).cast(),
+                exception,
+            )
+        })
+        .map(|value| ArrayBuffer(Object(value)))
     }
 
-    pub fn new_copy(ctx: Ctx<'js>, bytes: &[u8]) -> Result<Self> {
-        let mut owned = Vec::with_capacity(bytes.len().max(1));
-        owned.extend_from_slice(bytes);
-        let len = owned.len();
-        let capacity_matches = owned.capacity() == len || len == 0;
-        if !capacity_matches {
-            owned.shrink_to_fit();
-        }
-        let mut owned = core::mem::ManuallyDrop::new(owned);
-        let ptr = owned.as_mut_ptr();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: JSC takes ownership; `free_buffer` frees the Vec with the
-        // same length/capacity.
-        let raw = unsafe {
-            ffi::JSObjectMakeArrayBufferWithBytesNoCopy(
-                ctx.raw(),
-                ptr.cast(),
-                len,
-                Some(free_buffer),
-                len as *mut core::ffi::c_void,
-                &mut exception,
-            )
-        };
-        if !exception.is_null() {
-            // SAFETY: JSC did not take the buffer.
-            drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
-            return Err(ctx.throw_raw(exception));
-        }
-        // SAFETY: fresh object.
-        Ok(ArrayBuffer(Object(unsafe { Value::from_raw(ctx, raw as ffi::JSValueRef) })))
+    /// An `ArrayBuffer` with a copy of `items`.
+    pub fn new_copy<T: TypedArrayItem>(ctx: Ctx<'js>, items: impl AsRef<[T]>) -> Result<Self> {
+        ArrayBuffer::new(ctx, items.as_ref())
     }
 
     pub fn from_object(object: Object<'js>) -> Option<Self> {
-        (raw_typed_array_type(&object) == ffi::kJSTypedArrayTypeArrayBuffer).then(|| ArrayBuffer(object))
+        object.is_array_buffer().then(|| ArrayBuffer(object))
     }
 
-    /// Byte length.
+    /// The number of bytes. Zero for a buffer that is detached.
     pub fn len(&self) -> usize {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live buffer.
-        let len = unsafe { ffi::JSObjectGetArrayBufferByteLength(self.ctx().raw(), self.raw_object(), &mut exception) };
-        if exception.is_null() { len } else { 0 }
+        buffer_bytes(self).byte_length
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The raw bytes; `None` when detached.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live buffer.
-        let ptr = unsafe { ffi::JSObjectGetArrayBufferBytesPtr(self.ctx().raw(), self.raw_object(), &mut exception) };
-        if !exception.is_null() || ptr.is_null() {
-            return None;
-        }
-        // SAFETY: the buffer stays alive while `self` (a protection) does.
-        Some(unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), self.len()) })
+    /// A copy of the contents, as numbers. For the bytes that is `to_vec::<u8>()`.
+    ///
+    /// Fails if the buffer is detached, or is not a whole number of items long. If
+    /// other threads write to a shared buffer in the meantime, this gives some mix of
+    /// old and new bytes.
+    pub fn to_vec<T: TypedArrayItem>(&self) -> Result<Vec<T>> {
+        copy_items(self)
     }
 
-    /// View as a slice of `T`.
-    pub fn as_slice<T: TypedArrayItem>(&self) -> Result<&[T]> {
-        let bytes = self.as_bytes().ok_or(AsSliceError::BufferUsed)?;
-        if bytes.len() % core::mem::size_of::<T>() != 0 || bytes.as_ptr().align_offset(core::mem::align_of::<T>()) != 0 {
-            return Err(AsSliceError::InvalidAlignment.into());
-        }
-        // SAFETY: checked size and alignment; `T` is a plain number type.
-        Ok(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), bytes.len() / core::mem::size_of::<T>()) })
+    /// The bytes without a copy, or `None` if the buffer is detached.
+    ///
+    /// # Safety
+    /// While the slice is in use:
+    /// - no script runs, which could write to the buffer, resize it, detach it, or
+    ///   grow the WebAssembly memory it belongs to. Most calls into the runtime can
+    ///   run script, such as `Object::get`, and so can any `await`;
+    /// - no other thread writes to it. One can if it is a `SharedArrayBuffer`, or
+    ///   shared WebAssembly memory.
+    pub unsafe fn as_bytes(&self) -> Option<&[u8]> {
+        // SAFETY: from the caller.
+        unsafe { borrow_bytes(self) }
+    }
+
+    /// The bytes as numbers, without a copy.
+    ///
+    /// # Safety
+    /// That of [`as_bytes`](Self::as_bytes).
+    pub unsafe fn as_slice<T: TypedArrayItem>(&self) -> Result<&[T]> {
+        // SAFETY: from the caller.
+        slice_of(unsafe { self.as_bytes() })
     }
 
     pub fn as_object(&self) -> &Object<'js> {
@@ -151,9 +207,6 @@ impl<'js> ArrayBuffer<'js> {
     }
     pub fn into_value(self) -> Value<'js> {
         self.0.into_value()
-    }
-    pub fn ctx(&self) -> &Ctx<'js> {
-        self.0.ctx()
     }
 }
 
@@ -163,29 +216,19 @@ impl<'js> Deref for ArrayBuffer<'js> {
         &self.0
     }
 }
-
-impl<'js, T: TypedArrayItem> AsRef<[T]> for ArrayBuffer<'js> {
-    fn as_ref(&self) -> &[T] {
-        self.as_slice().expect("ArrayBuffer cannot be viewed as this slice type")
-    }
-}
-
 impl<'js> IntoJs<'js> for ArrayBuffer<'js> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self.into_value())
     }
 }
-
 impl<'js> FromJs<'js> for ArrayBuffer<'js> {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let type_name = value.type_name();
-        value
-            .into_object()
-            .and_then(ArrayBuffer::from_object)
-            .ok_or_else(|| Error::new_from_js(type_name, "ArrayBuffer"))
+        if buffer_bytes(&value).kind != BufferKind::ArrayBuffer {
+            return Err(Error::new_from_js(value.type_name(), "ArrayBuffer"));
+        }
+        Ok(ArrayBuffer(Object(value)))
     }
 }
-
 impl fmt::Debug for ArrayBuffer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ArrayBuffer({} bytes)", self.len())
@@ -194,87 +237,82 @@ impl fmt::Debug for ArrayBuffer<'_> {
 
 // ─── TypedArray ──────────────────────────────────────────────────────────
 
+/// A typed array, such as a `Uint8Array` for `TypedArray<u8>`. Node's `Buffer` is
+/// one of those too.
 #[repr(transparent)]
 pub struct TypedArray<'js, T>(pub(crate) Object<'js>, PhantomData<T>);
 
-impl<'js, T> Clone for TypedArray<'js, T> {
-    fn clone(&self) -> Self {
-        TypedArray(self.0.clone(), PhantomData)
-    }
-}
-
 impl<'js, T: TypedArrayItem> TypedArray<'js, T> {
-    /// Copy `src` into a new typed array.
-    pub fn new(ctx: Ctx<'js>, src: impl AsRef<[T]>) -> Result<Self> {
-        let buffer = ArrayBuffer::new(ctx, src)?;
-        Self::from_arraybuffer(buffer)
+    /// A typed array that takes over the memory of `items`, if that is a `Vec`.
+    /// Slices and arrays are copied.
+    pub fn new(ctx: Ctx<'js>, items: impl Into<Vec<T>>) -> Result<Self> {
+        Self::from_arraybuffer(ArrayBuffer::new(ctx, items)?)
     }
 
-    /// A typed array over the whole buffer.
+    /// A typed array over a whole buffer, whose length has to be a multiple of the
+    /// size of an item.
     pub fn from_arraybuffer(buffer: ArrayBuffer<'js>) -> Result<Self> {
         let ctx = *buffer.ctx();
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: valid context; live buffer.
-        let raw = unsafe { ffi::JSObjectMakeTypedArrayWithArrayBuffer(ctx.raw(), T::ARRAY_TYPE, buffer.raw_object(), &mut exception) };
-        if !exception.is_null() {
-            return Err(ctx.throw_raw(exception));
+        if !buffer.len().is_multiple_of(size_of::<T>()) {
+            return Err(AsSliceError::InvalidAlignment.into());
         }
-        // SAFETY: fresh object.
-        Ok(TypedArray(Object(unsafe { Value::from_raw(ctx, raw as ffi::JSValueRef) }), PhantomData))
+        // SAFETY: a live context and buffer.
+        ctx.check_value(|exception| unsafe {
+            ffi::JSObjectMakeTypedArrayWithArrayBuffer(ctx.global(), T::ARRAY_TYPE, buffer.raw(), exception)
+        })
+        .map(|value| TypedArray(Object(value), PhantomData))
     }
 
     pub fn from_object(object: Object<'js>) -> Option<Self> {
-        (raw_typed_array_type(&object) == T::ARRAY_TYPE).then(|| TypedArray(object, PhantomData))
+        object.is_typed_array::<T>().then(|| TypedArray(object, PhantomData))
     }
 
-    /// Element count.
+    /// The number of items. Zero for an array whose buffer is detached.
     pub fn len(&self) -> usize {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live typed array.
-        let len = unsafe { ffi::JSObjectGetTypedArrayLength(self.ctx().raw(), self.raw_object(), &mut exception) };
-        if exception.is_null() { len } else { 0 }
+        buffer_bytes(self).byte_length / size_of::<T>()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The underlying `ArrayBuffer`.
+    /// `array.buffer`. The array may be a view of only a part of it.
     pub fn arraybuffer(&self) -> Result<ArrayBuffer<'js>> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live typed array.
-        let raw = unsafe { ffi::JSObjectGetTypedArrayBuffer(self.ctx().raw(), self.raw_object(), &mut exception) };
-        if !exception.is_null() {
-            return Err(self.ctx().throw_raw(exception));
+        let ctx = *self.ctx();
+        // The array of a dead instance is some other object by now.
+        if !self.is_typed_array::<T>() {
+            return Err(Error::new_from_js(self.type_name(), T::CLASS_NAME));
         }
-        // SAFETY: object from the C API.
-        Ok(ArrayBuffer(Object(unsafe { Value::from_raw(*self.ctx(), raw as ffi::JSValueRef) })))
+        // SAFETY: a live context and typed array.
+        ctx.check_value(|exception| unsafe { ffi::JSObjectGetTypedArrayBuffer(ctx.global(), self.raw(), exception) })
+            .map(|value| ArrayBuffer(Object(value)))
     }
 
-    /// The raw bytes of the view; `None` when detached.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live typed array.
-        let ptr = unsafe { ffi::JSObjectGetTypedArrayBytesPtr(self.ctx().raw(), self.raw_object(), &mut exception) };
-        if !exception.is_null() || ptr.is_null() {
-            return None;
-        }
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live typed array.
-        let byte_len = unsafe { ffi::JSObjectGetTypedArrayByteLength(self.ctx().raw(), self.raw_object(), &mut exception) };
-        // SAFETY: the buffer stays alive while `self` (a protection) does.
-        Some(unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), byte_len) })
+    /// A copy of the items. Fails if the buffer is detached. See
+    /// [`ArrayBuffer::to_vec`].
+    pub fn to_vec(&self) -> Result<Vec<T>> {
+        copy_items(self)
     }
 
-    pub fn as_slice(&self) -> Result<&[T]> {
-        let bytes = self.as_bytes().ok_or(AsSliceError::BufferUsed)?;
-        if bytes.as_ptr().align_offset(core::mem::align_of::<T>()) != 0 {
-            return Err(AsSliceError::InvalidAlignment.into());
-        }
-        // SAFETY: a typed array's bytes are a whole number of `T`s.
-        Ok(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), bytes.len() / core::mem::size_of::<T>()) })
+    /// The bytes of the array without a copy, or `None` if its buffer is detached.
+    ///
+    /// # Safety
+    /// That of [`ArrayBuffer::as_bytes`].
+    pub unsafe fn as_bytes(&self) -> Option<&[u8]> {
+        // SAFETY: from the caller.
+        unsafe { borrow_bytes(self) }
     }
 
+    /// The items without a copy.
+    ///
+    /// # Safety
+    /// That of [`ArrayBuffer::as_bytes`].
+    pub unsafe fn as_slice(&self) -> Result<&[T]> {
+        // SAFETY: from the caller.
+        slice_of(unsafe { self.as_bytes() })
+    }
+}
+
+impl<'js, T> TypedArray<'js, T> {
     pub fn as_object(&self) -> &Object<'js> {
         &self.0
     }
@@ -287,62 +325,61 @@ impl<'js, T: TypedArrayItem> TypedArray<'js, T> {
     pub fn into_value(self) -> Value<'js> {
         self.0.into_value()
     }
-    pub fn ctx(&self) -> &Ctx<'js> {
-        self.0.ctx()
-    }
 }
 
+impl<T> Clone for TypedArray<'_, T> {
+    fn clone(&self) -> Self {
+        TypedArray(self.0.clone(), PhantomData)
+    }
+}
 impl<'js, T> Deref for TypedArray<'js, T> {
     type Target = Object<'js>;
     fn deref(&self) -> &Object<'js> {
         &self.0
     }
 }
-
-impl<'js, T: TypedArrayItem> AsRef<[T]> for TypedArray<'js, T> {
-    fn as_ref(&self) -> &[T] {
-        self.as_slice().expect("TypedArray cannot be viewed as a slice")
-    }
-}
-
-impl<'js, T: TypedArrayItem> IntoJs<'js> for TypedArray<'js, T> {
+impl<'js, T> IntoJs<'js> for TypedArray<'js, T> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self.into_value())
     }
 }
-
 impl<'js, T: TypedArrayItem> FromJs<'js> for TypedArray<'js, T> {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let type_name = value.type_name();
-        value
-            .into_object()
-            .and_then(TypedArray::from_object)
-            .ok_or_else(|| Error::new_from_js(type_name, T::CLASS_NAME))
+        if buffer_bytes(&value).kind != T::KIND {
+            return Err(Error::new_from_js(value.type_name(), T::CLASS_NAME));
+        }
+        Ok(TypedArray(Object(value), PhantomData))
     }
 }
-
-impl<'js, T: TypedArrayItem> fmt::Debug for TypedArray<'js, T> {
+impl<T: TypedArrayItem> fmt::Debug for TypedArray<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}({})", T::CLASS_NAME, self.len())
     }
 }
+// SAFETY: a handle is its own root, and nothing else uses its slot.
+unsafe impl<'js, T> Trace<'js> for TypedArray<'js, T> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        tracer.visit(self.as_value(), Kind::Object);
+    }
+}
+// SAFETY: replaces the lifetime.
+unsafe impl<'js, T: 'static> JsLifetime<'js> for TypedArray<'js, T> {
+    type Changed<'to> = TypedArray<'to, T>;
+}
 
 impl<'js> Object<'js> {
     pub fn is_typed_array<T: TypedArrayItem>(&self) -> bool {
-        raw_typed_array_type(self) == T::ARRAY_TYPE
+        buffer_bytes(self).kind == T::KIND
     }
-
-    pub fn is_array_buffer(&self) -> bool {
-        raw_typed_array_type(self) == ffi::kJSTypedArrayTypeArrayBuffer
-    }
-
     pub fn as_typed_array<T: TypedArrayItem>(&self) -> Option<&TypedArray<'js, T>> {
-        // SAFETY: `TypedArray` is `repr(transparent)` over `Object`.
-        self.is_typed_array::<T>().then(|| unsafe { &*(self as *const Object<'js> as *const TypedArray<'js, T>) })
+        // SAFETY: `TypedArray` is a transparent wrapper around an `Object`.
+        self.is_typed_array::<T>().then(|| unsafe { &*core::ptr::from_ref(self).cast::<TypedArray<'js, T>>() })
     }
-
+    pub fn is_array_buffer(&self) -> bool {
+        buffer_bytes(self).kind == BufferKind::ArrayBuffer
+    }
     pub fn as_array_buffer(&self) -> Option<&ArrayBuffer<'js>> {
-        // SAFETY: `ArrayBuffer` is `repr(transparent)` over `Object`.
-        self.is_array_buffer().then(|| unsafe { &*(self as *const Object<'js> as *const ArrayBuffer<'js>) })
+        // SAFETY: `ArrayBuffer` is a transparent wrapper around an `Object`.
+        self.is_array_buffer().then(|| unsafe { &*core::ptr::from_ref(self).cast::<ArrayBuffer<'js>>() })
     }
 }

@@ -40,10 +40,10 @@ Run these from the rbun repository root after `bun install` (which links the
 | `bun run _vendor update <ref>` | Fetch and detach the source submodule at `<ref>`, then generate `dist/` and `bun.gen.patch`. Commit the resulting outer-repository gitlink change. |
 | `bun run _vendor test` | Run the codemod fixture suite. |
 
-`generate` omits upstream `test/` and `bench/` from `dist/` because the pristine
-submodule already carries them. It preserves `build/`, `node_modules/`,
-`vendor/`, and `.cache/` in `dist/` so regeneration does not discard expensive
-local build state. The generated source itself is ignored by Git; only the
+`generate` omits upstream `bench/` and `test/` from `dist/` because the pristine
+submodule already carries them, except for `test/aot/native/`, which Bun's build
+reads. It preserves `build/`, `vendor/`, `.cache/` and every `node_modules/` in
+`dist/` so regeneration does not discard expensive local build state. The generated source itself is ignored by Git; only the
 submodule pin, patch configuration, and review diff are committed.
 
 After generating, run `bun run _build-bun` and `cargo test`.
@@ -53,12 +53,13 @@ After generating, run `bun run _build-bun` and `cargo test`.
 Every replacement is anchored on exact upstream source inside a structurally
 selected node and carries an `[rbun patch]` marker for idempotency. When Bun
 changes an anchor, the codemod throws `JSSG patch anchor drifted` instead of
-silently emitting an incomplete distribution. Update `codemods/bun/codemod.ts`
+silently emitting an incomplete distribution. It also fails if a file that
+`patch.json` lists comes out unpatched. Update `codemods/bun/codemod.ts`
 and its fixtures, run `bun run _vendor test`, then regenerate.
 
 The `files/` tree contains the `bun_embed_*` C ABI implementation and the
 `libbun_embed` link script. Edit those canonical copies here; never edit
 generated `dist/` directly.
 
-The build script sets `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` rather than patching
-Bun's `Cargo.toml`, keeping that upstream manifest untouched.
+CI rebuilds and replaces the published library when `bun.gen.patch` changes, so
+commit it along with the change that made it.

@@ -1,60 +1,56 @@
-//! Raw bindings: the subset of JavaScriptCore's public C API that `rbun` uses
-//! (`<JavaScriptCore/JavaScript.h>`), plus Bun's embedding entry points
-//! (`packages/com/github/oven-sh/bun/dist/src/runtime/embed.rs`). All exported by
-//! `libbun_embed.dylib`.
+//! Raw bindings to `libbun_embed.dylib`: rbun's own C ABI, and the few parts of
+//! JavaScriptCore's public C API (`<JavaScriptCore/JavaScript.h>`) that it does
+//! not replace.
+//!
+//! The `bun_embed_*` functions are defined next to Bun, in
+//! `packages/dev/improve/rbun/configs/patching/codemods/bun/files/`:
+//! `src/runtime/embed.rs` has the process, the VM and the event loop, and
+//! `src/jsc/bindings/RbunEmbed.cpp` has JavaScript values. Their contracts are
+//! documented there.
+//!
+//! Nothing here is stable: it changes with every [`ABI_VERSION`].
 
-#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code)]
+#![allow(non_snake_case)]
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 
-pub type JSContextRef = *const c_void;
-pub type JSGlobalContextRef = *mut c_void;
-pub type JSValueRef = *const c_void;
-pub type JSObjectRef = *mut c_void;
-pub type JSStringRef = *mut c_void;
-pub type JSClassRef = *mut c_void;
-pub type JSPropertyNameArrayRef = *mut c_void;
-pub type JSChar = u16;
+/// The version of the `bun_embed_*` ABI these declarations describe. A runtime
+/// refuses to start with a library that reports another.
+pub const ABI_VERSION: u32 = 2;
 
-pub type JSType = c_uint;
-pub const kJSTypeUndefined: JSType = 0;
-pub const kJSTypeNull: JSType = 1;
-pub const kJSTypeBoolean: JSType = 2;
-pub const kJSTypeNumber: JSType = 3;
-pub const kJSTypeString: JSType = 4;
-pub const kJSTypeObject: JSType = 5;
-pub const kJSTypeSymbol: JSType = 6;
-pub const kJSTypeBigInt: JSType = 7;
+/// The bits of a JavaScript value (`EncodedJSValue`, also the C API's
+/// `JSValueRef`). Never zero for a value, so zero stands for "none".
+pub type RawValue = usize;
 
-pub type JSPropertyAttributes = c_uint;
-pub const kJSPropertyAttributeNone: JSPropertyAttributes = 0;
-pub const kJSPropertyAttributeReadOnly: JSPropertyAttributes = 1 << 1;
-pub const kJSPropertyAttributeDontEnum: JSPropertyAttributes = 1 << 2;
-pub const kJSPropertyAttributeDontDelete: JSPropertyAttributes = 1 << 3;
+/// The VM's global object, which is also the C API's `JSContextRef`.
+pub type RawGlobal = *mut c_void;
 
-pub type JSClassAttributes = c_uint;
-pub const kJSClassAttributeNone: JSClassAttributes = 0;
-pub const kJSClassAttributeNoAutomaticPrototype: JSClassAttributes = 1 << 1;
+/// Bytes lent for one call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BunEmbedBytes {
+    pub ptr: *const u8,
+    pub len: usize,
+}
 
+impl BunEmbedBytes {
+    pub fn new(bytes: &[u8]) -> Self {
+        BunEmbedBytes { ptr: bytes.as_ptr(), len: bytes.len() }
+    }
+}
 
-pub type JSTypedArrayType = c_uint;
-pub const kJSTypedArrayTypeInt8Array: JSTypedArrayType = 0;
-pub const kJSTypedArrayTypeInt16Array: JSTypedArrayType = 1;
-pub const kJSTypedArrayTypeInt32Array: JSTypedArrayType = 2;
-pub const kJSTypedArrayTypeUint8Array: JSTypedArrayType = 3;
-pub const kJSTypedArrayTypeUint8ClampedArray: JSTypedArrayType = 4;
-pub const kJSTypedArrayTypeUint16Array: JSTypedArrayType = 5;
-pub const kJSTypedArrayTypeUint32Array: JSTypedArrayType = 6;
-pub const kJSTypedArrayTypeFloat32Array: JSTypedArrayType = 7;
-pub const kJSTypedArrayTypeFloat64Array: JSTypedArrayType = 8;
-pub const kJSTypedArrayTypeArrayBuffer: JSTypedArrayType = 9;
-pub const kJSTypedArrayTypeNone: JSTypedArrayType = 10;
-pub const kJSTypedArrayTypeBigInt64Array: JSTypedArrayType = 11;
-pub const kJSTypedArrayTypeBigUint64Array: JSTypedArrayType = 12;
+#[repr(C)]
+pub struct BunEmbedVmOptions {
+    pub cwd: BunEmbedBytes,
+    /// Empty for a VM that is not made to run one program.
+    pub main: BunEmbedBytes,
+    pub arguments: *const BunEmbedBytes,
+    pub argument_count: usize,
+    pub test_mode: bool,
+    pub smol: bool,
+}
 
-pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(bytes: *mut c_void, deallocator_context: *mut c_void)>;
-
-/// Result counters produced by Bun's native `bun:test` runner.
+/// Counters produced by Bun's native `bun:test` runner.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BunEmbedTestResult {
@@ -67,330 +63,284 @@ pub struct BunEmbedTestResult {
     pub unhandled_errors: u32,
 }
 
-pub type JSObjectInitializeCallback = Option<unsafe extern "C" fn(ctx: JSContextRef, object: JSObjectRef)>;
-pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(object: JSObjectRef)>;
-pub type JSObjectCallAsFunctionCallback = Option<
-    unsafe extern "C" fn(
-        ctx: JSContextRef,
-        function: JSObjectRef,
-        this_object: JSObjectRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef,
->;
-pub type JSObjectCallAsConstructorCallback = Option<
-    unsafe extern "C" fn(
-        ctx: JSContextRef,
-        constructor: JSObjectRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef,
->;
+/// One call into a host function. Valid until it returns.
+#[repr(C)]
+pub struct CallInfo {
+    pub callee: RawValue,
+    /// `undefined` in a construct call.
+    pub this_value: RawValue,
+    /// `undefined` in an ordinary call.
+    pub new_target: RawValue,
+    pub arguments: *const RawValue,
+    pub argument_count: usize,
+}
+
+/// The characters of a string: Latin-1 or UTF-16.
+#[repr(C)]
+pub struct StringCharacters {
+    pub characters: *const c_void,
+    pub length: usize,
+    pub is_8bit: bool,
+}
+
+/// What kind of binary data a value is.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    None,
+    ArrayBuffer,
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+    DataView,
+}
 
 #[repr(C)]
-pub struct JSStaticValue {
-    pub name: *const c_char,
-    pub get_property: *const c_void,
-    pub set_property: *const c_void,
-    pub attributes: JSPropertyAttributes,
+pub struct BufferBytes {
+    pub data: *mut c_void,
+    pub byte_length: usize,
+    pub kind: BufferKind,
+    pub detached: bool,
+    pub shared: bool,
 }
 
-#[repr(C)]
-pub struct JSStaticFunction {
-    pub name: *const c_char,
-    pub call_as_function: JSObjectCallAsFunctionCallback,
-    pub attributes: JSPropertyAttributes,
+/// Bits of [`bun_embed_classify`].
+pub mod kind {
+    pub const STRING: u32 = 1 << 0;
+    pub const SYMBOL: u32 = 1 << 1;
+    pub const BIG_INT: u32 = 1 << 2;
+    pub const OBJECT: u32 = 1 << 3;
+    pub const CALLABLE: u32 = 1 << 4;
+    pub const CONSTRUCTOR: u32 = 1 << 5;
+    pub const ARRAY: u32 = 1 << 6;
+    pub const ERROR: u32 = 1 << 7;
+    pub const PROMISE: u32 = 1 << 8;
+    pub const DATE: u32 = 1 << 9;
 }
 
-/// Field order matches `JSObjectRef.h` exactly.
-#[repr(C)]
-pub struct JSClassDefinition {
-    pub version: c_int,
-    pub attributes: JSClassAttributes,
-    pub class_name: *const c_char,
-    pub parent_class: JSClassRef,
-    pub static_values: *const JSStaticValue,
-    pub static_functions: *const JSStaticFunction,
-    pub initialize: JSObjectInitializeCallback,
-    pub finalize: JSObjectFinalizeCallback,
-    pub has_property: *const c_void,
-    pub get_property: *const c_void,
-    pub set_property: *const c_void,
-    pub delete_property: *const c_void,
-    pub get_property_names: *const c_void,
-    pub call_as_function: JSObjectCallAsFunctionCallback,
-    pub call_as_constructor: JSObjectCallAsConstructorCallback,
-    pub has_instance: *const c_void,
-    pub convert_to_type: *const c_void,
+/// Bits of a property's `flags`.
+pub mod property {
+    pub const WRITABLE: u32 = 1 << 0;
+    pub const ENUMERABLE: u32 = 1 << 1;
+    pub const CONFIGURABLE: u32 = 1 << 2;
 }
 
-impl JSClassDefinition {
-    pub const EMPTY: JSClassDefinition = JSClassDefinition {
-        version: 0,
-        attributes: kJSClassAttributeNone,
-        class_name: core::ptr::null(),
-        parent_class: core::ptr::null_mut(),
-        static_values: core::ptr::null(),
-        static_functions: core::ptr::null(),
-        initialize: None,
-        finalize: None,
-        has_property: core::ptr::null(),
-        get_property: core::ptr::null(),
-        set_property: core::ptr::null(),
-        delete_property: core::ptr::null(),
-        get_property_names: core::ptr::null(),
-        call_as_function: None,
-        call_as_constructor: None,
-        has_instance: core::ptr::null(),
-        convert_to_type: core::ptr::null(),
-    };
+/// `kJSRelationConditionEqual`, from `JSValueCompareInt64`.
+pub const RELATION_EQUAL: u32 = 1;
+
+/// `JSTypedArrayType`, for `JSObjectMakeTypedArrayWithArrayBuffer`.
+pub mod typed_array {
+    pub const INT8: u32 = 0;
+    pub const INT16: u32 = 1;
+    pub const INT32: u32 = 2;
+    pub const UINT8: u32 = 3;
+    pub const UINT16: u32 = 5;
+    pub const UINT32: u32 = 6;
+    pub const FLOAT32: u32 = 7;
+    pub const FLOAT64: u32 = 8;
+    pub const BIG_INT64: u32 = 11;
+    pub const BIG_UINT64: u32 = 12;
 }
+
+pub type CallFn = unsafe extern "C" fn(data: *mut c_void, call: *const CallInfo, exception: *mut RawValue) -> RawValue;
+/// Runs while the collector sweeps, so it may only queue `data`.
+pub type DropFn = unsafe extern "C" fn(data: *mut c_void);
+/// Runs with the VM stopped, possibly on a collector thread. `phase` is 0 for
+/// roots and 1 for what live instances hold.
+pub type VisitFn = unsafe extern "C" fn(data: *mut c_void, visitor: *mut c_void, phase: c_int);
+pub type ImportMetaFn = unsafe extern "C" fn(global: RawGlobal, key: RawValue, meta: RawValue);
+pub type ErrorFn = unsafe extern "C" fn(data: *mut c_void, error: RawValue);
+pub type BytesDeallocator = unsafe extern "C" fn(bytes: *mut c_void, context: *mut c_void);
 
 unsafe extern "C" {
-    // ─── JSBase / JSContextRef ───
-    pub fn JSEvaluateScript(
-        ctx: JSContextRef,
-        script: JSStringRef,
-        this_object: JSObjectRef,
-        source_url: JSStringRef,
-        starting_line_number: c_int,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef;
-    pub fn JSGarbageCollect(ctx: JSContextRef);
-    pub fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
-
-    // ─── JSStringRef ───
-    pub fn JSStringCreateWithCharacters(chars: *const JSChar, num_chars: usize) -> JSStringRef;
-    pub fn JSStringCreateWithUTF8CString(string: *const c_char) -> JSStringRef;
-    pub fn JSStringRetain(string: JSStringRef) -> JSStringRef;
-    pub fn JSStringRelease(string: JSStringRef);
-    pub fn JSStringGetLength(string: JSStringRef) -> usize;
-    pub fn JSStringGetCharactersPtr(string: JSStringRef) -> *const JSChar;
-    pub fn JSStringGetMaximumUTF8CStringSize(string: JSStringRef) -> usize;
-    pub fn JSStringGetUTF8CString(string: JSStringRef, buffer: *mut c_char, buffer_size: usize) -> usize;
-
-    // ─── JSValueRef ───
-    pub fn JSValueGetType(ctx: JSContextRef, value: JSValueRef) -> JSType;
-    pub fn JSValueIsUndefined(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsNull(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsBoolean(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsNumber(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsString(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsObject(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsArray(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsStrictEqual(ctx: JSContextRef, a: JSValueRef, b: JSValueRef) -> bool;
-    pub fn JSValueIsInstanceOfConstructor(
-        ctx: JSContextRef,
-        value: JSValueRef,
-        constructor: JSObjectRef,
-        exception: *mut JSValueRef,
-    ) -> bool;
-    pub fn JSValueMakeUndefined(ctx: JSContextRef) -> JSValueRef;
-    pub fn JSValueMakeNull(ctx: JSContextRef) -> JSValueRef;
-    pub fn JSValueMakeBoolean(ctx: JSContextRef, boolean: bool) -> JSValueRef;
-    pub fn JSValueMakeNumber(ctx: JSContextRef, number: f64) -> JSValueRef;
-    pub fn JSValueMakeString(ctx: JSContextRef, string: JSStringRef) -> JSValueRef;
-    pub fn JSValueMakeFromJSONString(ctx: JSContextRef, string: JSStringRef) -> JSValueRef;
-    pub fn JSValueCreateJSONString(
-        ctx: JSContextRef,
-        value: JSValueRef,
-        indent: c_uint,
-        exception: *mut JSValueRef,
-    ) -> JSStringRef;
-    pub fn JSValueToBoolean(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueToNumber(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> f64;
-    pub fn JSValueToStringCopy(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSStringRef;
-    pub fn JSValueToObject(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSObjectRef;
-    pub fn JSValueProtect(ctx: JSContextRef, value: JSValueRef);
-    pub fn JSValueUnprotect(ctx: JSContextRef, value: JSValueRef);
-
-    // ─── JSObjectRef ───
-    pub fn JSClassCreate(definition: *const JSClassDefinition) -> JSClassRef;
-    pub fn JSClassRetain(class: JSClassRef) -> JSClassRef;
-    pub fn JSClassRelease(class: JSClassRef);
-    pub fn JSObjectMake(ctx: JSContextRef, class: JSClassRef, data: *mut c_void) -> JSObjectRef;
-    pub fn JSObjectMakeFunctionWithCallback(
-        ctx: JSContextRef,
-        name: JSStringRef,
-        call_as_function: JSObjectCallAsFunctionCallback,
-    ) -> JSObjectRef;
-    pub fn JSObjectMakeConstructor(
-        ctx: JSContextRef,
-        class: JSClassRef,
-        call_as_constructor: JSObjectCallAsConstructorCallback,
-    ) -> JSObjectRef;
-    pub fn JSObjectMakeArray(
-        ctx: JSContextRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectMakeError(
-        ctx: JSContextRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectMakeDeferredPromise(
-        ctx: JSContextRef,
-        resolve: *mut JSObjectRef,
-        reject: *mut JSObjectRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectGetPrototype(ctx: JSContextRef, object: JSObjectRef) -> JSValueRef;
-    pub fn JSObjectSetPrototype(ctx: JSContextRef, object: JSObjectRef, value: JSValueRef);
-    pub fn JSObjectHasProperty(ctx: JSContextRef, object: JSObjectRef, property_name: JSStringRef) -> bool;
-    pub fn JSObjectGetProperty(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        property_name: JSStringRef,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef;
-    pub fn JSObjectSetProperty(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        property_name: JSStringRef,
-        value: JSValueRef,
-        attributes: JSPropertyAttributes,
-        exception: *mut JSValueRef,
-    );
-    pub fn JSObjectDeleteProperty(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        property_name: JSStringRef,
-        exception: *mut JSValueRef,
-    ) -> bool;
-    pub fn JSObjectGetPropertyAtIndex(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        property_index: c_uint,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef;
-    pub fn JSObjectSetPropertyAtIndex(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        property_index: c_uint,
-        value: JSValueRef,
-        exception: *mut JSValueRef,
-    );
-    pub fn JSObjectGetPrivate(object: JSObjectRef) -> *mut c_void;
-    pub fn JSObjectSetPrivate(object: JSObjectRef, data: *mut c_void) -> bool;
-    pub fn JSObjectIsFunction(ctx: JSContextRef, object: JSObjectRef) -> bool;
-    pub fn JSObjectCallAsFunction(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        this_object: JSObjectRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef;
-    pub fn JSObjectIsConstructor(ctx: JSContextRef, object: JSObjectRef) -> bool;
-    pub fn JSObjectCallAsConstructor(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        argument_count: usize,
-        arguments: *const JSValueRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectCopyPropertyNames(ctx: JSContextRef, object: JSObjectRef) -> JSPropertyNameArrayRef;
-    pub fn JSPropertyNameArrayRelease(array: JSPropertyNameArrayRef);
-    pub fn JSPropertyNameArrayGetCount(array: JSPropertyNameArrayRef) -> usize;
-    pub fn JSPropertyNameArrayGetNameAtIndex(array: JSPropertyNameArrayRef, index: usize) -> JSStringRef;
-
-
-    // ─── property keys ───
-    pub fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, key: JSValueRef, exception: *mut JSValueRef) -> bool;
-    pub fn JSObjectGetPropertyForKey(ctx: JSContextRef, object: JSObjectRef, key: JSValueRef, exception: *mut JSValueRef) -> JSValueRef;
-    pub fn JSObjectSetPropertyForKey(
-        ctx: JSContextRef,
-        object: JSObjectRef,
-        key: JSValueRef,
-        value: JSValueRef,
-        attributes: JSPropertyAttributes,
-        exception: *mut JSValueRef,
-    );
-    pub fn JSObjectDeletePropertyForKey(ctx: JSContextRef, object: JSObjectRef, key: JSValueRef, exception: *mut JSValueRef) -> bool;
-
-    // ─── symbols / bigint / dates ───
-    pub fn JSValueMakeSymbol(ctx: JSContextRef, description: JSStringRef) -> JSValueRef;
-    pub fn JSValueIsSymbol(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsBigInt(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSValueIsDate(ctx: JSContextRef, value: JSValueRef) -> bool;
-    pub fn JSBigIntCreateWithInt64(ctx: JSContextRef, integer: i64, exception: *mut JSValueRef) -> JSValueRef;
-    pub fn JSBigIntCreateWithUInt64(ctx: JSContextRef, integer: u64, exception: *mut JSValueRef) -> JSValueRef;
-    pub fn JSBigIntCreateWithDouble(ctx: JSContextRef, value: f64, exception: *mut JSValueRef) -> JSValueRef;
-    pub fn JSValueToInt64(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> i64;
-    pub fn JSValueToUInt64(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> u64;
-    pub fn JSValueToInt32(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> i32;
-    pub fn JSObjectMakeDate(ctx: JSContextRef, argument_count: usize, arguments: *const JSValueRef, exception: *mut JSValueRef) -> JSObjectRef;
-
-    // ─── typed arrays / array buffers ───
-    pub fn JSValueGetTypedArrayType(ctx: JSContextRef, value: JSValueRef, exception: *mut JSValueRef) -> JSTypedArrayType;
-    pub fn JSObjectMakeTypedArray(ctx: JSContextRef, array_type: JSTypedArrayType, length: usize, exception: *mut JSValueRef) -> JSObjectRef;
-    pub fn JSObjectMakeTypedArrayWithArrayBuffer(
-        ctx: JSContextRef,
-        array_type: JSTypedArrayType,
-        buffer: JSObjectRef,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectGetTypedArrayBytesPtr(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> *mut c_void;
-    pub fn JSObjectGetTypedArrayLength(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
-    pub fn JSObjectGetTypedArrayByteLength(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
-    pub fn JSObjectGetTypedArrayByteOffset(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
-    pub fn JSObjectGetTypedArrayBuffer(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> JSObjectRef;
-    pub fn JSObjectMakeArrayBufferWithBytesNoCopy(
-        ctx: JSContextRef,
-        bytes: *mut c_void,
-        byte_length: usize,
-        deallocator: JSTypedArrayBytesDeallocator,
-        deallocator_context: *mut c_void,
-        exception: *mut JSValueRef,
-    ) -> JSObjectRef;
-    pub fn JSObjectGetArrayBufferBytesPtr(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> *mut c_void;
-    pub fn JSObjectGetArrayBufferByteLength(ctx: JSContextRef, object: JSObjectRef, exception: *mut JSValueRef) -> usize;
-
-    pub fn bun_embed_vm_delete_module_registry_entry(vm: *mut c_void, specifier_ptr: *const u8, specifier_len: usize) -> bool;
-    /// Install (or clear, with `None`) the per-module `import.meta` hook. The
-    /// callback receives the module specifier and the freshly created
-    /// `import.meta` object; see `Runtime::set_import_meta_hook`.
-    pub fn bun_embed_vm_set_import_meta_callback(
-        callback: Option<unsafe extern "C" fn(*mut c_void, JSValueRef, JSValueRef)>,
-    );
-
-    // ─── Bun embedding (packages/com/github/oven-sh/bun/dist/src/runtime/embed.rs) ───
+    // ─── Process and VM ───
+    pub fn bun_embed_abi_version() -> u32;
     pub fn bun_embed_run_internal_process_mode();
-    pub fn bun_embed_init(argc: c_int, argv: *const *const c_char, install_crash_handler: bool);
-    pub fn bun_embed_vm_create(cwd_ptr: *const u8, cwd_len: usize) -> *mut c_void;
-    pub fn bun_embed_test_vm_create(cwd_ptr: *const u8, cwd_len: usize) -> *mut c_void;
-    pub fn bun_embed_test_run_file(
-        vm: *mut c_void,
-        path_ptr: *const u8,
-        path_len: usize,
-        out_result: *mut BunEmbedTestResult,
-    ) -> c_int;
-    pub fn bun_embed_vm_global_object(vm: *mut c_void) -> *mut c_void;
-    pub fn bun_embed_vm_configure_entrypoint(
-        vm: *mut c_void,
-        main_ptr: *const u8,
-        main_len: usize,
-        argv_ptrs: *const *const u8,
-        argv_lens: *const usize,
-        argc: usize,
-    ) -> bool;
-    pub fn bun_embed_vm_run_eval(vm: *mut c_void, source_ptr: *const u8, source_len: usize) -> c_int;
+    pub fn bun_embed_init(exec_arguments: *const BunEmbedBytes, exec_argument_count: usize, install_crash_handler: bool);
+    pub fn bun_embed_vm_create(options: *const BunEmbedVmOptions) -> *mut c_void;
+    pub fn bun_embed_vm_global_object(vm: *mut c_void) -> RawGlobal;
+    pub fn bun_embed_vm_run_eval(vm: *mut c_void, source: BunEmbedBytes) -> c_int;
+    pub fn bun_embed_vm_finish_process(vm: *mut c_void) -> !;
+    pub fn bun_embed_vm_delete_module_registry_entry(vm: *mut c_void, specifier: BunEmbedBytes);
+    pub fn bun_embed_vm_garbage_collect(vm: *mut c_void) -> usize;
+    pub fn bun_embed_vm_report_error(vm: *mut c_void, error: RawValue);
+    pub fn bun_embed_gc_report_memory(global: RawGlobal, bytes: usize);
+    pub fn bun_embed_vm_is_exiting(vm: *mut c_void) -> bool;
+    pub fn bun_embed_context_id(global: RawGlobal) -> u32;
+    pub fn bun_embed_post(context_id: u32, callback: unsafe extern "C" fn(data: *mut c_void), data: *mut c_void);
+    pub fn bun_embed_vm_set_error_callback(vm: *mut c_void, callback: Option<ErrorFn>, data: *mut c_void);
+    pub fn bun_embed_set_import_meta_callback(callback: Option<ImportMetaFn>);
+    pub fn bun_embed_last_error(out_len: *mut usize) -> *const u8;
+    pub fn bun_embed_test_run_file(vm: *mut c_void, path: BunEmbedBytes, result: *mut BunEmbedTestResult) -> c_int;
+
+    // ─── Event loop ───
     pub fn bun_embed_vm_tick(vm: *mut c_void);
+    pub fn bun_embed_vm_wait(vm: *mut c_void, longest_wait_ms: i64);
     pub fn bun_embed_vm_drain_microtasks(vm: *mut c_void);
     pub fn bun_embed_vm_is_event_loop_alive(vm: *mut c_void) -> bool;
-    pub fn bun_embed_vm_auto_tick_active(vm: *mut c_void);
-    pub fn bun_embed_vm_run_until_idle(vm: *mut c_void);
-    pub fn bun_embed_vm_finish_process(vm: *mut c_void) -> !;
-    pub fn bun_embed_vm_wait_for_promise(vm: *mut c_void, promise: usize) -> c_int;
-    pub fn bun_embed_promise_status(promise: usize) -> c_int;
-    pub fn bun_embed_promise_result(vm: *mut c_void, promise: usize) -> usize;
-    pub fn bun_embed_promise_set_handled(vm: *mut c_void, promise: usize);
-    pub fn bun_embed_vm_garbage_collect(vm: *mut c_void) -> usize;
+    pub fn bun_embed_vm_has_work_left(vm: *mut c_void) -> bool;
+    /// Any thread may call this one.
     pub fn bun_embed_vm_wakeup(vm: *mut c_void);
-    pub fn bun_embed_last_error(out_len: *mut usize) -> *const u8;
+    pub fn bun_embed_vm_ref_keep_alive(vm: *mut c_void);
+    pub fn bun_embed_vm_unref_keep_alive(vm: *mut c_void);
+
+    // ─── Functions and scripts ───
+    pub fn bun_embed_function_create(
+        global: RawGlobal,
+        name: *const u8,
+        name_length: usize,
+        length: c_uint,
+        constructible: bool,
+        data: *mut c_void,
+        call: CallFn,
+        drop: DropFn,
+    ) -> RawValue;
+    pub fn bun_embed_call(
+        global: RawGlobal,
+        function: RawValue,
+        this_value: RawValue,
+        arguments: *const RawValue,
+        argument_count: usize,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn bun_embed_construct(
+        global: RawGlobal,
+        constructor: RawValue,
+        arguments: *const RawValue,
+        argument_count: usize,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn bun_embed_evaluate(
+        global: RawGlobal,
+        source: *const u8,
+        source_length: usize,
+        url: *const u8,
+        url_length: usize,
+        exception: *mut RawValue,
+    ) -> RawValue;
+
+    // ─── Instances ───
+    pub fn bun_embed_instance_structure(global: RawGlobal, prototype: RawValue) -> RawValue;
+    pub fn bun_embed_instance_create(global: RawGlobal, structure: RawValue, data: *mut c_void, drop: DropFn) -> RawValue;
+    pub fn bun_embed_instance_data(value: RawValue) -> *mut c_void;
+
+    // ─── Garbage collection ───
+    pub fn bun_embed_gc_set_visitor(global: RawGlobal, data: *mut c_void, visit: VisitFn);
+    pub fn bun_embed_gc_append(visitor: *mut c_void, values: *const RawValue, count: usize);
+    pub fn bun_embed_gc_is_marked(cell: RawValue) -> bool;
+
+    // ─── Strings and symbols ───
+    pub fn bun_embed_string_create(global: RawGlobal, characters: *const u8, length: usize, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_atom_create(global: RawGlobal, characters: *const u8, length: usize) -> RawValue;
+    pub fn bun_embed_string_characters(
+        global: RawGlobal,
+        string: RawValue,
+        out: *mut StringCharacters,
+        exception: *mut RawValue,
+    ) -> bool;
+    pub fn bun_embed_to_string(global: RawGlobal, value: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_symbol_create(global: RawGlobal, description: *const u8, length: usize) -> RawValue;
+    pub fn bun_embed_symbol_description(global: RawGlobal, symbol: RawValue) -> RawValue;
+
+    // ─── Properties ───
+    pub fn bun_embed_get(global: RawGlobal, object: RawValue, key: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_set(global: RawGlobal, object: RawValue, key: RawValue, value: RawValue, exception: *mut RawValue);
+    pub fn bun_embed_define_value(
+        global: RawGlobal,
+        object: RawValue,
+        key: RawValue,
+        value: RawValue,
+        flags: c_uint,
+        exception: *mut RawValue,
+    );
+    pub fn bun_embed_define_accessor(
+        global: RawGlobal,
+        object: RawValue,
+        key: RawValue,
+        getter: RawValue,
+        setter: RawValue,
+        flags: c_uint,
+        exception: *mut RawValue,
+    );
+    pub fn bun_embed_own_keys(
+        global: RawGlobal,
+        object: RawValue,
+        strings: bool,
+        symbols: bool,
+        enumerable_only: bool,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn bun_embed_get_prototype(global: RawGlobal, object: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_set_prototype(global: RawGlobal, object: RawValue, prototype: RawValue, exception: *mut RawValue);
+
+    // ─── Kinds, errors, JSON, buffers ───
+    pub fn bun_embed_classify(global: RawGlobal, value: RawValue) -> u32;
+    pub fn bun_embed_error_create(global: RawGlobal, kind: c_int, message: *const u8, length: usize) -> RawValue;
+    pub fn bun_embed_json_parse(global: RawGlobal, text: *const u8, length: usize, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_json_stringify(global: RawGlobal, value: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_buffer_bytes(value: RawValue, out: *mut BufferBytes);
+
+    // ─── Promises ───
+    pub fn bun_embed_promise_create(global: RawGlobal) -> RawValue;
+    pub fn bun_embed_promise_settle(global: RawGlobal, promise: RawValue, value: RawValue, rejected: bool);
+    pub fn bun_embed_promise_on_settled(global: RawGlobal, promise: RawValue, callback: RawValue);
+    pub fn bun_embed_promise_status(promise: RawValue) -> c_int;
+    pub fn bun_embed_promise_result(vm: *mut c_void, promise: RawValue) -> RawValue;
+    pub fn bun_embed_promise_set_handled(vm: *mut c_void, promise: RawValue);
+
+    // ─── JavaScriptCore's C API ───
+    pub fn JSContextGetGlobalObject(ctx: RawGlobal) -> RawValue;
+    pub fn JSObjectMake(ctx: RawGlobal, class: *mut c_void, data: *mut c_void) -> RawValue;
+    pub fn JSObjectMakeArray(ctx: RawGlobal, count: usize, values: *const RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn JSObjectMakeDate(ctx: RawGlobal, count: usize, arguments: *const RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn JSObjectMakeDeferredPromise(
+        ctx: RawGlobal,
+        resolve: *mut RawValue,
+        reject: *mut RawValue,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn JSObjectHasPropertyForKey(ctx: RawGlobal, object: RawValue, key: RawValue, exception: *mut RawValue) -> bool;
+    pub fn JSObjectDeletePropertyForKey(ctx: RawGlobal, object: RawValue, key: RawValue, exception: *mut RawValue) -> bool;
+
+    pub fn JSValueIsStrictEqual(ctx: RawGlobal, a: RawValue, b: RawValue) -> bool;
+    pub fn JSValueIsInstanceOfConstructor(
+        ctx: RawGlobal,
+        value: RawValue,
+        constructor: RawValue,
+        exception: *mut RawValue,
+    ) -> bool;
+    pub fn JSValueToBoolean(ctx: RawGlobal, value: RawValue) -> bool;
+    pub fn JSValueToNumber(ctx: RawGlobal, value: RawValue, exception: *mut RawValue) -> f64;
+    pub fn JSValueToInt32(ctx: RawGlobal, value: RawValue, exception: *mut RawValue) -> i32;
+    pub fn JSValueToInt64(ctx: RawGlobal, value: RawValue, exception: *mut RawValue) -> i64;
+    pub fn JSValueToUInt64(ctx: RawGlobal, value: RawValue, exception: *mut RawValue) -> u64;
+    pub fn JSValueCompareInt64(ctx: RawGlobal, value: RawValue, integer: i64, exception: *mut RawValue) -> u32;
+    pub fn JSValueCompareUInt64(ctx: RawGlobal, value: RawValue, integer: u64, exception: *mut RawValue) -> u32;
+    pub fn JSBigIntCreateWithInt64(ctx: RawGlobal, integer: i64, exception: *mut RawValue) -> RawValue;
+    pub fn JSBigIntCreateWithUInt64(ctx: RawGlobal, integer: u64, exception: *mut RawValue) -> RawValue;
+
+    pub fn JSObjectMakeArrayBufferWithBytesNoCopy(
+        ctx: RawGlobal,
+        bytes: *mut c_void,
+        byte_length: usize,
+        deallocator: Option<BytesDeallocator>,
+        deallocator_context: *mut c_void,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn JSObjectMakeTypedArrayWithArrayBuffer(
+        ctx: RawGlobal,
+        array_type: c_uint,
+        buffer: RawValue,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn JSObjectGetTypedArrayBuffer(ctx: RawGlobal, object: RawValue, exception: *mut RawValue) -> RawValue;
 }

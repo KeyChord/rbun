@@ -1,31 +1,221 @@
-//! Property descriptors and key filters, mirroring `rquickjs::object`.
+//! [`Object`], its properties and their descriptors.
 
-use crate::atom::Atom;
-use crate::error::Result;
+use core::fmt;
+use core::marker::PhantomData;
+use core::ops::Deref;
+
+use crate::atom::{Atom, FromAtom, IntoAtom};
+use crate::ctx::Ctx;
+use crate::error::{Error, Result};
+use crate::ffi::{self, property};
 use crate::function::{Function, IntoJsFunc};
-use crate::runtime::Ctx;
-use crate::value::{Array, FromJs, IntoJs, Object, Value};
-use crate::atom::FromAtom;
+use crate::value::{Array, ArrayIter, FromJs, IntoJs, Value};
 
-/// Which own keys [`Object::own_keys`] returns.
+/// An object. Arrays, functions, promises and errors are objects as well.
+#[repr(transparent)]
+#[derive(Clone)]
+pub struct Object<'js>(pub(crate) Value<'js>);
+
+impl<'js> Object<'js> {
+    /// `{}`.
+    pub fn new(ctx: Ctx<'js>) -> Result<Self> {
+        // SAFETY: a live context. Without a class, the object is a plain one.
+        ctx.check_value(|_| unsafe { ffi::JSObjectMake(ctx.global(), core::ptr::null_mut(), core::ptr::null_mut()) })
+            .map(Object)
+    }
+
+    pub(crate) fn wrap(value: Value<'js>) -> Self {
+        Object(value)
+    }
+    pub fn from_value(value: Value<'js>) -> Result<Self> {
+        value.try_into_object().map_err(|value| Error::new_from_js(value.type_name(), "object"))
+    }
+    pub fn as_value(&self) -> &Value<'js> {
+        &self.0
+    }
+    pub fn into_value(self) -> Value<'js> {
+        self.0
+    }
+    pub fn as_inner(&self) -> &Value<'js> {
+        &self.0
+    }
+    pub fn into_inner(self) -> Value<'js> {
+        self.0
+    }
+
+    /// `object[key]`.
+    pub fn get<K: IntoAtom<'js>, V: FromJs<'js>>(&self, key: K) -> Result<V> {
+        let ctx = self.ctx;
+        let key = key.into_atom(&ctx)?;
+        // SAFETY: a live context, object and key.
+        let value = ctx.check_value(|exception| unsafe { ffi::bun_embed_get(ctx.global(), self.raw(), key.raw(), exception) })?;
+        V::from_js(&ctx, value)
+    }
+
+    /// `object[key] = value`, as in strict mode: fails if the property is
+    /// read-only.
+    pub fn set<K: IntoAtom<'js>, V: IntoJs<'js>>(&self, key: K, value: V) -> Result<()> {
+        let ctx = self.ctx;
+        let key = key.into_atom(&ctx)?;
+        let value = value.into_js(&ctx)?;
+        // SAFETY: a live context, object, key and value.
+        ctx.check(|exception| unsafe { ffi::bun_embed_set(ctx.global(), self.raw(), key.raw(), value.raw(), exception) })
+    }
+
+    /// `key in object`.
+    pub fn contains_key<K: IntoAtom<'js>>(&self, key: K) -> Result<bool> {
+        let ctx = self.ctx;
+        let key = key.into_atom(&ctx)?;
+        // SAFETY: a live context, object and key.
+        ctx.check(|exception| unsafe { ffi::JSObjectHasPropertyForKey(ctx.global(), self.raw(), key.raw(), exception) })
+    }
+
+    /// `delete object[key]`, as in strict mode: fails if the property cannot be
+    /// deleted.
+    pub fn remove<K: IntoAtom<'js>>(&self, key: K) -> Result<()> {
+        let ctx = self.ctx;
+        let key = key.into_atom(&ctx)?;
+        // SAFETY: a live context, object and key.
+        let deleted = ctx
+            .check(|exception| unsafe { ffi::JSObjectDeletePropertyForKey(ctx.global(), self.raw(), key.raw(), exception) })?;
+        if deleted {
+            return Ok(());
+        }
+        Err(crate::Exception::throw_type(&ctx, "Unable to delete property."))
+    }
+
+    /// `Object.keys(object)`.
+    pub fn keys<K: FromAtom<'js>>(&self) -> ObjectKeysIter<'js, K> {
+        self.own_keys(Filter::new().string().enum_only())
+    }
+
+    /// `Object.entries(object)`. Reads each property when the iterator gets to it.
+    pub fn props<K: FromAtom<'js>, V: FromJs<'js>>(&self) -> ObjectIter<'js, K, V> {
+        self.own_props(Filter::new().string().enum_only())
+    }
+
+    /// The object's own keys that `filter` lets through.
+    pub fn own_keys<K: FromAtom<'js>>(&self, filter: Filter) -> ObjectKeysIter<'js, K> {
+        ObjectKeysIter { keys: Keys::of(self, filter), key: PhantomData }
+    }
+
+    /// The object's own properties whose keys `filter` lets through.
+    pub fn own_props<K: FromAtom<'js>, V: FromJs<'js>>(&self, filter: Filter) -> ObjectIter<'js, K, V> {
+        ObjectIter { object: self.clone(), keys: Keys::of(self, filter), property: PhantomData }
+    }
+
+    /// `Object.defineProperty`, with a value, a [`Property`] or an [`Accessor`].
+    pub fn prop<K: IntoAtom<'js>, P: AsProperty<'js>>(&self, key: K, property: P) -> Result<()> {
+        let key = key.into_atom(&self.ctx)?;
+        property.define(&self.ctx, self, &key)
+    }
+
+    pub(crate) fn define_value(&self, key: &Atom<'js>, value: &Value<'js>, flags: u32) -> Result<()> {
+        let ctx = self.ctx;
+        // SAFETY: a live context, object, key and value.
+        ctx.check(|exception| unsafe {
+            ffi::bun_embed_define_value(ctx.global(), self.raw(), key.raw(), value.raw(), flags, exception)
+        })
+    }
+
+    /// `getter` and `setter` are functions, or `undefined` for none.
+    pub(crate) fn define_accessor(&self, key: &Atom<'js>, getter: &Value<'js>, setter: &Value<'js>, flags: u32) -> Result<()> {
+        let ctx = self.ctx;
+        // SAFETY: a live context, object, key and functions.
+        ctx.check(|exception| unsafe {
+            ffi::bun_embed_define_accessor(ctx.global(), self.raw(), key.raw(), getter.raw(), setter.raw(), flags, exception)
+        })
+    }
+
+    /// `Object.getPrototypeOf(object)`; `None` for `null`.
+    pub fn prototype(&self) -> Result<Option<Object<'js>>> {
+        let ctx = self.ctx;
+        // SAFETY: a live context and object.
+        let prototype =
+            ctx.check_value(|exception| unsafe { ffi::bun_embed_get_prototype(ctx.global(), self.raw(), exception) })?;
+        Ok(prototype.into_object())
+    }
+
+    /// `Object.setPrototypeOf(object, prototype)`; `None` for `null`.
+    pub fn set_prototype(&self, prototype: Option<&Object<'js>>) -> Result<()> {
+        let ctx = self.ctx;
+        let prototype = prototype.map_or_else(|| Value::new_null(ctx), |prototype| prototype.0.clone());
+        // SAFETY: a live context, object and prototype.
+        ctx.check(|exception| unsafe { ffi::bun_embed_set_prototype(ctx.global(), self.raw(), prototype.raw(), exception) })
+    }
+}
+
+impl<'js> Deref for Object<'js> {
+    type Target = Value<'js>;
+    fn deref(&self) -> &Value<'js> {
+        &self.0
+    }
+}
+impl<'js> AsRef<Value<'js>> for Object<'js> {
+    fn as_ref(&self) -> &Value<'js> {
+        &self.0
+    }
+}
+impl PartialEq for Object<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl<'js> From<Object<'js>> for Value<'js> {
+    fn from(object: Object<'js>) -> Self {
+        object.0
+    }
+}
+impl<'js> IntoJs<'js> for Object<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.0)
+    }
+}
+impl<'js> IntoJs<'js> for &Object<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.0.clone())
+    }
+}
+impl<'js> FromJs<'js> for Object<'js> {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Object::from_value(value)
+    }
+}
+impl fmt::Debug for Object<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<'js> IntoIterator for Object<'js> {
+    type Item = Result<(Atom<'js>, Value<'js>)>;
+    type IntoIter = ObjectIter<'js, Atom<'js>, Value<'js>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.props()
+    }
+}
+
+// ─── Keys ────────────────────────────────────────────────────────────────
+
+/// Which keys [`Object::own_keys`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct Filter {
     string: bool,
     symbol: bool,
-    private: bool,
     enum_only: bool,
 }
 
+/// All keys.
 impl Default for Filter {
     fn default() -> Self {
-        Filter { string: true, symbol: true, private: false, enum_only: false }
+        Filter { string: true, symbol: true, enum_only: false }
     }
 }
 
 impl Filter {
-    /// No keys at all; combine with the setters.
+    /// No keys. Add some with the methods below.
     pub const fn new() -> Self {
-        Filter { string: false, symbol: false, private: false, enum_only: false }
+        Filter { string: false, symbol: false, enum_only: false }
     }
     pub const fn string(mut self) -> Self {
         self.string = true;
@@ -35,94 +225,128 @@ impl Filter {
         self.symbol = true;
         self
     }
-    /// Accepted for compatibility; JavaScriptCore has no enumerable private
-    /// keys.
-    pub const fn private(mut self) -> Self {
-        self.private = true;
-        self
-    }
+    /// Leave out properties that are not enumerable.
     pub const fn enum_only(mut self) -> Self {
         self.enum_only = true;
         self
     }
 }
 
-pub(crate) fn own_key_values<'js>(object: &Object<'js>, filter: Filter) -> std::vec::IntoIter<Atom<'js>> {
-    let ctx = *object.ctx();
-    let keys = (|| -> Result<Vec<Atom<'js>>> {
-        let own_keys = ctx.function("ownKeys")?;
-        let array: Array<'js> = own_keys.call((object, filter.string, filter.symbol, filter.enum_only))?;
-        array.iter::<Value<'js>>().map(|v| Atom::from_value(ctx, &v?)).collect()
-    })()
-    .unwrap_or_default();
-    keys.into_iter()
+/// The keys, or the exception from the `ownKeys` trap of a proxy.
+enum Keys<'js> {
+    Read(ArrayIter<'js, Value<'js>>),
+    Failed(Option<Error>),
 }
 
-/// Iterator over `(key, value)` pairs (see [`Object::props`]).
+impl<'js> Keys<'js> {
+    fn of(object: &Object<'js>, filter: Filter) -> Self {
+        let ctx = object.ctx;
+        // SAFETY: a live context and object.
+        let keys = ctx.check_value(|exception| unsafe {
+            ffi::bun_embed_own_keys(ctx.global(), object.raw(), filter.string, filter.symbol, filter.enum_only, exception)
+        });
+        match keys {
+            Ok(keys) => Keys::Read(Array::wrap(keys).iter()),
+            Err(error) => Keys::Failed(Some(error)),
+        }
+    }
+
+    fn next(&mut self) -> Option<Result<Atom<'js>>> {
+        match self {
+            Keys::Read(keys) => keys.next().map(|key| key.map(Atom)),
+            Keys::Failed(error) => error.take().map(Err),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Keys::Read(keys) => keys.size_hint(),
+            Keys::Failed(error) => (error.iter().len(), Some(error.iter().len())),
+        }
+    }
+}
+
+/// Iterator over the keys of an object; see [`Object::keys`].
+pub struct ObjectKeysIter<'js, K> {
+    keys: Keys<'js>,
+    key: PhantomData<K>,
+}
+
+impl<'js, K: FromAtom<'js>> Iterator for ObjectKeysIter<'js, K> {
+    type Item = Result<K>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.next().map(|key| key.and_then(K::from_atom))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+/// Iterator over the properties of an object; see [`Object::props`].
 pub struct ObjectIter<'js, K, V> {
-    pub(crate) object: Object<'js>,
-    pub(crate) keys: std::vec::IntoIter<Atom<'js>>,
-    pub(crate) _marker: core::marker::PhantomData<(K, V)>,
+    object: Object<'js>,
+    keys: Keys<'js>,
+    property: PhantomData<(K, V)>,
 }
 
 impl<'js, K: FromAtom<'js>, V: FromJs<'js>> Iterator for ObjectIter<'js, K, V> {
     type Item = Result<(K, V)>;
     fn next(&mut self) -> Option<Self::Item> {
-        let atom = self.keys.next()?;
-        Some((|| {
-            let value: V = self.object.get(&atom)?;
-            Ok((K::from_atom(atom)?, value))
-        })())
+        let key = self.keys.next()?;
+        Some(key.and_then(|key| {
+            let value = self.object.get(&key)?;
+            Ok((K::from_atom(key)?, value))
+        }))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
     }
 }
 
-/// Something that can be defined as a property (see [`Object::prop`]).
+// ─── Descriptors ─────────────────────────────────────────────────────────
+
+/// What [`Object::prop`] can define.
 pub trait AsProperty<'js> {
     fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()>;
 }
 
-/// A data property. Read-only, non-enumerable and non-configurable unless the
-/// corresponding setter is called (rquickjs' defaults).
+/// A property with a value. As with `Object.defineProperty`, it is read-only, not
+/// enumerable and not configurable unless it is made so.
 pub struct Property<T> {
     value: T,
-    writable: bool,
-    configurable: bool,
-    enumerable: bool,
+    flags: u32,
 }
 
 impl<T> From<T> for Property<T> {
     fn from(value: T) -> Self {
-        Property { value, writable: false, configurable: false, enumerable: false }
+        Property { value, flags: 0 }
     }
 }
 
 impl<T> Property<T> {
     pub fn writable(mut self) -> Self {
-        self.writable = true;
+        self.flags |= property::WRITABLE;
         self
     }
     pub fn configurable(mut self) -> Self {
-        self.configurable = true;
+        self.flags |= property::CONFIGURABLE;
         self
     }
     pub fn enumerable(mut self) -> Self {
-        self.enumerable = true;
+        self.flags |= property::ENUMERABLE;
         self
     }
 }
 
 impl<'js, T: IntoJs<'js>> AsProperty<'js> for Property<T> {
     fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
-        let value = self.value.into_js(ctx)?;
-        let define = ctx.function("defineProperty")?;
-        define.call::<_, ()>((object, key, value, self.writable, self.enumerable, self.configurable))
+        object.define_value(key, &self.value.into_js(ctx)?, self.flags)
     }
 }
 
-/// Any plain value defines a read-only, non-enumerable, non-configurable
-/// property (like rquickjs).
 macro_rules! as_property_value {
-    ($($t:ty),*) => {$(
+    ($($t:ty)*) => {$(
+        /// The same as [`Property::from`].
         impl<'js> AsProperty<'js> for $t {
             fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
                 Property::from(self).define(ctx, object, key)
@@ -130,79 +354,71 @@ macro_rules! as_property_value {
         }
     )*};
 }
-as_property_value!((), bool, i8, i16, i32, i64, u8, u16, u32, u64, usize, isize, f32, f64, &str, std::string::String, char);
-impl<'js> AsProperty<'js> for Value<'js> {
-    fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
-        Property::from(self).define(ctx, object, key)
-    }
-}
-impl<'js> AsProperty<'js> for Object<'js> {
-    fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
-        Property::from(self).define(ctx, object, key)
-    }
-}
-impl<'js> AsProperty<'js> for Function<'js> {
-    fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
-        Property::from(self).define(ctx, object, key)
-    }
-}
+as_property_value!(
+    () bool char i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 &str std::string::String
+    Value<'js> Object<'js> Function<'js> Array<'js> crate::Constructor<'js> crate::String<'js>
+);
 
-/// Placeholder for an accessor without a setter.
-pub struct NoSetter;
+/// In the place of the getter or setter that an [`Accessor`] lacks.
+pub struct NoAccessor;
 
-/// Either a function convertible with [`IntoJsFunc`] or [`NoSetter`].
+/// A getter or setter: a Rust function, or [`NoAccessor`].
 pub trait MaybeFunc<'js, P> {
-    fn into_function(self, ctx: &Ctx<'js>) -> Result<Option<Function<'js>>>;
+    /// The function, or `undefined`.
+    fn into_function(self, ctx: &Ctx<'js>) -> Result<Value<'js>>;
 }
-impl<'js> MaybeFunc<'js, ()> for NoSetter {
-    fn into_function(self, _ctx: &Ctx<'js>) -> Result<Option<Function<'js>>> {
-        Ok(None)
+impl<'js> MaybeFunc<'js, ()> for NoAccessor {
+    fn into_function(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(Value::new_undefined(*ctx))
     }
 }
-impl<'js, F: IntoJsFunc<'js, P> + 'js, P> MaybeFunc<'js, P> for F {
-    fn into_function(self, ctx: &Ctx<'js>) -> Result<Option<Function<'js>>> {
-        Ok(Some(Function::new(*ctx, self)?))
+impl<'js, F: IntoJsFunc<'js, P> + 'js, P: 'js> MaybeFunc<'js, P> for F {
+    fn into_function(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Function::new(*ctx, self).map(Function::into_value)
     }
 }
 
-/// An accessor property with a getter and an optional setter.
-pub struct Accessor<G, S = NoSetter, PG = (), PS = ()> {
+/// A property with a getter, a setter or both. Not enumerable and not configurable
+/// unless it is made so.
+pub struct Accessor<G, S = NoAccessor, PG = (), PS = ()> {
     getter: G,
     setter: S,
-    configurable: bool,
-    enumerable: bool,
-    _marker: core::marker::PhantomData<(PG, PS)>,
+    flags: u32,
+    params: PhantomData<(PG, PS)>,
 }
 
-impl<G, PG> From<G> for Accessor<G, NoSetter, PG, ()> {
+impl<G, PG> From<G> for Accessor<G, NoAccessor, PG, ()> {
     fn from(getter: G) -> Self {
-        Accessor { getter, setter: NoSetter, configurable: false, enumerable: false, _marker: core::marker::PhantomData }
+        Accessor { getter, setter: NoAccessor, flags: 0, params: PhantomData }
     }
 }
 
-impl<G, PG> Accessor<G, NoSetter, PG, ()> {
+impl<G, PG> Accessor<G, NoAccessor, PG, ()> {
+    /// With a getter.
     pub fn new(getter: G) -> Self {
         Accessor::from(getter)
     }
 
+    /// Add a setter.
     pub fn set<S, PS>(self, setter: S) -> Accessor<G, S, PG, PS> {
-        Accessor { getter: self.getter, setter, configurable: self.configurable, enumerable: self.enumerable, _marker: core::marker::PhantomData }
+        Accessor { getter: self.getter, setter, flags: self.flags, params: PhantomData }
     }
 }
 
-impl<S, PS> Accessor<NoSetter, S, (), PS> {
+impl<S, PS> Accessor<NoAccessor, S, (), PS> {
+    /// With a setter only.
     pub fn new_set(setter: S) -> Self {
-        Accessor { getter: NoSetter, setter, configurable: false, enumerable: false, _marker: core::marker::PhantomData }
+        Accessor { getter: NoAccessor, setter, flags: 0, params: PhantomData }
     }
 }
 
 impl<G, S, PG, PS> Accessor<G, S, PG, PS> {
     pub fn configurable(mut self) -> Self {
-        self.configurable = true;
+        self.flags |= property::CONFIGURABLE;
         self
     }
     pub fn enumerable(mut self) -> Self {
-        self.enumerable = true;
+        self.flags |= property::ENUMERABLE;
         self
     }
 }
@@ -213,15 +429,8 @@ where
     S: MaybeFunc<'js, PS>,
 {
     fn define(self, ctx: &Ctx<'js>, object: &Object<'js>, key: &Atom<'js>) -> Result<()> {
-        let getter = match self.getter.into_function(ctx)? {
-            Some(getter) => getter.into_value(),
-            None => Value::new_undefined(*ctx),
-        };
-        let setter = match self.setter.into_function(ctx)? {
-            Some(setter) => setter.into_value(),
-            None => Value::new_undefined(*ctx),
-        };
-        let define = ctx.function("defineAccessor")?;
-        define.call::<_, ()>((object, key, getter, setter, self.enumerable, self.configurable))
+        let getter = self.getter.into_function(ctx)?;
+        let setter = self.setter.into_function(ctx)?;
+        object.define_accessor(key, &getter, &setter, self.flags)
     }
 }

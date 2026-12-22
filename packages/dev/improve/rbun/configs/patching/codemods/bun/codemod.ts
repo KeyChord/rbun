@@ -1,14 +1,19 @@
 /**
  * JSSG codemod that makes Bun's Rust runtime embeddable by rbun.
  *
- * Three source files are touched; each is routed by a content signature so the
- * same codemod can be pointed at either file (and at the fixtures under
- * `@fixtures/`, whose names don't match the real paths):
+ * Each source file is routed by a content signature, so the same codemod can be
+ * pointed at any of them (and at the fixtures under `@fixtures/`, whose names
+ * don't match the real paths):
  *
  *   src/runtime/lib.rs          Mount `pub(crate) mod embed;` next to the other
  *                               runtime modules. The module body itself is
  *                               `files/src/runtime/embed.rs`, copied verbatim
  *                               by `packages/com/github/oven-sh/bun/_vendor.ts`.
+ *   src/runtime/cli/test_command.rs
+ *                               Mount `embed` as a child module, so that
+ *                               `files/src/runtime/cli/test_command_embed.rs`
+ *                               can build the reporter, which has private
+ *                               fields.
  *   src/jsc/bindings/ZigGlobalObject.cpp
  *                               `GlobalObject::moduleLoaderCreateImportMetaProperties`
  *                               is JSC's per-module `import.meta` factory. Its
@@ -23,21 +28,16 @@
  *                               `AbstractModuleRecord`), so this push-shaped hook
  *                               is how rbun offers rquickjs's `Module::meta`
  *                               capability without patching JSC internals.
- *   src/jsc/ModuleLoader.rs     `could_be_plugin` upstream only
- *                               forwards `ns:` specifiers to runtime
- *                               `onResolve` hooks, so a bare name such as
- *                               `chord` never reaches rbun's `Resolver` (which
- *                               follows rquickjs semantics and must see every
- *                               specifier). Forward everything that is neither
- *                               absolute nor relative; hooks return `undefined`
- *                               for names they don't own and Bun's regular
- *                               resolution takes over.
+ *   src/jsc/bindings/MimallocOverrideDarwin.cpp
+ *                               Bun's `operator new` and `operator delete`,
+ *                               which the executable exports to the whole
+ *                               process. A library keeps them to itself.
  *
  * Idempotent: every replacement carries a `[rbun patch]` marker and is skipped
  * when the marker is already present, so re-running over an already patched
- * file returns `null`. An anchor that no longer matches upstream throws — a
- * loud signal to revisit the patch after a Bun upgrade rather than shipping a
- * silently unpatched runtime.
+ * file returns `null`. An anchor or a whole file that no longer matches
+ * upstream throws: a loud signal to revisit the patch after a Bun upgrade,
+ * rather than shipping a silently unpatched runtime.
  */
 
 import type { SgRoot } from "@codemod.com/jssg-types/main";
@@ -55,15 +55,22 @@ async function codemod(root: SgRoot<Cpp | Rust>): Promise<string | null> {
   if (source.includes("pub(crate) mod dispatch;") && source.includes("pub(crate) mod hw_exports;")) {
     return patchRuntimeLib(root);
   }
-  // src/jsc/ModuleLoader.rs: the plugin pre-filter.
-  if (source.includes("fn could_be_plugin(")) {
-    return patchModuleLoader(root);
+  // src/runtime/cli/test_command.rs: `bun test`.
+  if (source.includes("pub(crate) struct TestCommand;") && source.includes("struct CommandLineReporter")) {
+    return patchTestCommand(root);
   }
   // src/jsc/bindings/ZigGlobalObject.cpp: the per-module `import.meta` factory.
   if (source.includes("GlobalObject::moduleLoaderCreateImportMetaProperties")) {
     return patchImportMeta(root);
   }
-  return null;
+  // src/jsc/bindings/MimallocOverrideDarwin.cpp: the allocator on macOS.
+  if (source.includes("#define BUN_CALLED_FROM_EXECUTABLE")) {
+    return patchDarwinAllocator(root);
+  }
+  throw new Error(
+    `${root.filename()} matches no patch signature: upstream moved or renamed the code this ` +
+      `codemod edits. Port the patch, or drop the file from patch.json if it is obsolete.`,
+  );
 }
 
 function patchRuntimeLib(root: SgRoot<Rust>): string | null {
@@ -86,30 +93,21 @@ pub(crate) mod embed;`,
   ]);
 }
 
-function patchModuleLoader(root: SgRoot<Rust>): string | null {
+function patchTestCommand(root: SgRoot<Rust>): string | null {
   return applyJssgNodePatches(root, [
     {
-      contains: "fn could_be_plugin(specifier: &[u8]) -> bool {",
-      kinds: ["function_item"],
+      contains: "pub(crate) struct TestCommand;",
+      kinds: ["struct_item"],
       replacements: [
         {
-          from: `    !bun_paths::is_absolute(specifier)
-        && bun_core::strings::index_of_char_usize(specifier, b':').is_some()
-`,
+          from: "pub(crate) struct TestCommand;",
           marker: MARKER,
-          to: `    // ${MARKER} upstream only forwards \`ns:\` specifiers here, so a bare
-    // name such as \`chord\` never reaches a runtime \`onResolve\` hook.
-    // Embedders using rbun's \`Resolver\` (modelled on rquickjs, whose
-    // resolvers see every specifier) need bare names too, so forward
-    // everything that is neither absolute nor relative. The hook still
-    // returns \`undefined\` for names it does not own, falling through to
-    // bun's regular resolution.
-    !bun_paths::is_absolute(specifier)
-        && !(specifier.starts_with(b"./")
-            || specifier.starts_with(b"../")
-            || specifier == b"."
-            || specifier == b"..")
-`,
+          to: `pub(crate) struct TestCommand;
+
+// ${MARKER} \`bun:test\` for rbun, next to \`TestCommand::exec\` because it fills in
+// private fields of the reporter.
+#[path = "test_command_embed.rs"]
+pub(crate) mod embed;`,
         },
       ],
     },
@@ -161,11 +159,42 @@ function patchImportMeta(root: SgRoot<Cpp>): string | null {
           from: `JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObject* globalObject,`,
           marker: `${MARKER} import.meta embedder callback`,
           to: `// ${MARKER} import.meta embedder callback. Set by the host through
-// \`bun_embed_vm_set_import_meta_callback\` (src/runtime/embed.rs); null when no
+// \`bun_embed_set_import_meta_callback\` (src/runtime/embed.rs); null when no
 // host installed one, which is the case for the normal bun executable.
 extern "C" void (*bun_embed_import_meta_callback)(void* globalObject, JSC::EncodedJSValue key, JSC::EncodedJSValue meta) = nullptr;
 
 JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObject* globalObject,`,
+        },
+      ],
+    },
+  ]);
+}
+
+/**
+ * `src/jsc/bindings/MimallocOverrideDarwin.cpp`: leave the host's allocator
+ * alone.
+ *
+ * `std::string` buffers are allocated and released both by code inlined in Bun
+ * and by libc++.1.dylib, so the two have to agree on `operator new`. The `bun`
+ * executable exports its own for dyld to bind every image to. A library that did
+ * so would replace the operators of the host and of every system framework in
+ * it, and would still crash when it is loaded with `dlopen`, which binds nothing
+ * again. So take the blocks of `operator new` from the system allocator, whose
+ * `free` is what libc++ calls. Bun's `operator delete` already releases blocks
+ * of either allocator. `malloc`, Rust and JavaScriptCore still use Bun's.
+ */
+function patchDarwinAllocator(root: SgRoot<Cpp>): string | null {
+  return applyJssgNodePatches(root, [
+    {
+      contains: "#define BUN_CALLED_FROM_EXECUTABLE",
+      kinds: ["preproc_def"],
+      replacements: [
+        {
+          from: "#define BUN_CALLED_FROM_EXECUTABLE isInExecutable(__builtin_return_address(0))",
+          marker: MARKER,
+          to: `// ${MARKER} always false in a library, which does not export these operators:
+// libc++.1.dylib has to be able to release what they allocate.
+#define BUN_CALLED_FROM_EXECUTABLE false`,
         },
       ],
     },

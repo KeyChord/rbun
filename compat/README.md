@@ -6,10 +6,9 @@
 This suite runs the same fixture in two fresh processes and compares the
 observable result:
 
-1. `packages/com/github/oven-sh/bun/dist/build/release/bun`, built by `_build-bun`
-   from the generated `dist/` tree (the Bun submodule pinned at
-   `packages/com/github/oven-sh/bun/src` plus rbun's patches), using
-   `reference-driver.mjs` to dynamically import the fixture.
+1. The Bun release of the commit that `packages/com/github/oven-sh/bun/src` is
+   pinned to, using `reference-driver.mjs` to dynamically import the fixture. That
+   is the `bun` on `PATH`, or the one that `RBUN_REFERENCE_BUN` names.
 2. `rbun-compat-host`, which initializes rbun through its production
    `Runtime` / `Module::import` path, waits for module evaluation and event-loop
    work, and mirrors `process.exitCode`.
@@ -21,17 +20,12 @@ Only CRLF and the two different temporary-root paths are normalized.
 
 ## Run it
 
-Build the vendored Bun and dylib first (a downloaded prebuilt dylib is not
-enough, because the reference executable comes from the same local build),
-then run:
-
 ```sh
-bun run _build-bun
 cargo test --test bun_compat -- --nocapture
 ```
 
-The test verifies that the reference executable's revision matches the Bun
-source submodule's current commit. These environment variables are available
+The dylib can be a local build or a downloaded one. The test verifies that the
+reference executable's revision matches the Bun source submodule's current commit. These environment variables are available
 for focused or external runs:
 
 ```sh
@@ -100,8 +94,8 @@ executable has no comparable API.
 
 `_run-upstream-bun-tests` is the complementary native-`bun:test`
 harness. It reads `test/` directly from the pinned pristine Bun submodule,
-then executes unchanged upstream files under both the matching Bun executable
-from generated `dist/` and rbun's embedded test VM. A file passes only when
+then executes unchanged upstream files under both the matching Bun release and
+rbun's embedded test VM. A file passes only when
 both processes succeed and their pass/fail/skip/todo, assertion, file, and
 unhandled-error counts match exactly.
 

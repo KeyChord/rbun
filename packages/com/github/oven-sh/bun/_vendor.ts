@@ -23,10 +23,31 @@ const DIST_DIR = path.join(VENDOR_DIR, "dist");
 const PATCHES_DIR = path.join(ROOT, "packages/dev/improve/rbun/configs/patching");
 const CODEMODS_DIR = path.join(PATCHES_DIR, "codemods");
 const GENERATED_PATCH = path.join(PATCHES_DIR, "bun.gen.patch");
+/** Carried by every edit the codemods make. */
+const PATCH_MARKER = "[rbun patch]";
 
-// These are either unnecessary in the build distribution or expensive local
-// build state. Excluded destination paths survive regeneration.
-const DIST_EXCLUDES = ["/.git", "/test", "/bench", "/build", "/node_modules", "/vendor", "/.cache"];
+// Rsync filters: the first one that matches a path decides. Excluded paths are
+// either unnecessary in the build distribution or expensive local build state,
+// and survive regeneration in the destination.
+const DIST_FILTERS = [
+  // Bun's source globs fail to configure without the AoT compiler's native
+  // tests. Nothing else in the 500 MB of `test/` is build input.
+  "--include=/test/",
+  "--include=/test/aot/",
+  "--include=/test/aot/native/",
+  "--exclude=/test/aot/*",
+  "--exclude=/test/*",
+  "--exclude=/.git",
+  "--exclude=/bench",
+  "--exclude=/build",
+  // At any depth: workspaces have one of their own, and Bun tracks none here.
+  "--exclude=node_modules",
+  "--exclude=/vendor",
+  "--exclude=/.cache",
+  // Bun's build writes these into its source tree, and its .gitignore has them.
+  "--exclude=/.cargo/config.toml",
+  "--exclude=/src/runtime/bake/generated.ts",
+];
 
 interface Bundle {
   language: string;
@@ -161,13 +182,9 @@ function ensureCodemodCli(): void {
   }
 }
 
-function rsyncArgs(): string[] {
-  return DIST_EXCLUDES.map((exclude) => `--exclude=${exclude}`);
-}
-
 function syncTree(source: string, destination: string): void {
   fs.mkdirSync(destination, { recursive: true });
-  run("rsync", ["-a", "--delete", ...rsyncArgs(), `${source}/`, `${destination}/`]);
+  run("rsync", ["-a", "--delete", ...DIST_FILTERS, `${source}/`, `${destination}/`]);
 }
 
 /** Run a package's JSSG codemod over one file in place. */
@@ -216,6 +233,11 @@ function applyPackage(pkg: PatchPackage): void {
       fail(`${pkg.name}: ${bundle.path} not present in ${path.relative(ROOT, pkg.targetDir)}`);
     }
     runJssg(pkg, target, bundle.language);
+    // The codemod CLI can exit 0 for a file whose transform threw. Shipping an
+    // unpatched runtime is worse than failing here.
+    if (!fs.readFileSync(target, "utf8").includes(PATCH_MARKER)) {
+      fail(`${pkg.name}: the codemod left ${bundle.path} unpatched`);
+    }
   }
 }
 
@@ -237,8 +259,8 @@ function generateDistribution(packages: PatchPackage[]): void {
     materializeDistribution(packages, generated);
     fs.mkdirSync(DIST_DIR, { recursive: true });
     // Compare file content, not mtimes. This leaves an unchanged dist tree
-    // untouched so repeated generation does not invalidate Ninja/Cargo state.
-    run("rsync", ["-rclp", "--delete", ...rsyncArgs(), `${generated}/`, `${DIST_DIR}/`]);
+    // untouched so repeated generation does not invalidate the build's state.
+    run("rsync", ["-rclp", "--delete", ...DIST_FILTERS, `${generated}/`, `${DIST_DIR}/`]);
   } finally {
     fs.rmSync(scratch, { force: true, recursive: true });
   }
@@ -298,7 +320,7 @@ function checkDistribution(packages: PatchPackage[]): void {
     materializeDistribution(packages, expected);
     const changes = run(
       "rsync",
-      ["-nrcl", "--delete", "--out-format=%i %n", ...rsyncArgs(), `${expected}/`, `${DIST_DIR}/`],
+      ["-nrcl", "--delete", "--out-format=%i %n", ...DIST_FILTERS, `${expected}/`, `${DIST_DIR}/`],
       { quiet: true },
     )
       .split("\n")

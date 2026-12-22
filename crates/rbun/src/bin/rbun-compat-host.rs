@@ -66,8 +66,7 @@ fn main() {
 fn run_fixture(fixture: PathBuf, cwd: PathBuf) -> Result<i32, String> {
     let runtime = Runtime::new_with(RuntimeOptions {
         cwd,
-        argv: None,
-        install_crash_handler: false,
+        ..RuntimeOptions::default()
     })
     .map_err(|error| error.to_string())?;
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;

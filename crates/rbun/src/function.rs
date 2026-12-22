@@ -1,83 +1,90 @@
-//! Functions: calling JavaScript functions and exposing Rust closures to
-//! JavaScript, mirroring `rquickjs::function`.
+//! Calling functions of script, and giving script functions written in Rust.
 //!
-//! JSC's `JSObjectMakeFunctionWithCallback` produces a real `Function` (with
-//! `Function.prototype`, `.call`, `.bind`, …) but carries no user data, so
-//! the closure is looked up by the function object's identity in a
-//! thread-local registry. Function objects created this way are protected for
-//! the runtime's lifetime, which keeps their identity stable.
+//! [`Function::new`] takes any closure whose parameters implement [`FromParam`]
+//! and whose result implements [`IntoJs`]:
+//!
+//! ```no_run
+//! # use rbun::{Ctx, Function, Object, Opt, This};
+//! # fn run(ctx: Ctx<'_>) -> rbun::Result<()> {
+//! let greet = Function::new(ctx, |this: This<Object>, name: String, loud: Opt<bool>| -> rbun::Result<String> {
+//!     let greeting: String = this.get("greeting")?;
+//!     Ok(format!("{greeting} {name}{}", if loud.unwrap_or(false) { "!" } else { "" }))
+//! })?;
+//! # Ok(()) }
+//! ```
+//!
+//! An `Err` is thrown in script. A panic is too, and then goes on in the Rust code
+//! that called into script. The closure is dropped some time after script has let
+//! go of the function.
 
 use core::cell::{Cell, RefCell};
-use core::future::Future;
+use core::ffi::c_void;
 use core::marker::PhantomData;
-use std::collections::HashMap;
-use std::rc::Rc;
+use core::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::error::{BorrowError, Error, Result};
-use crate::ffi;
-use crate::runtime::{CURRENT, Ctx, RuntimeInner};
-use crate::string::JsString;
+use smallvec::SmallVec;
+
+use crate::atom::PredefinedAtom;
+use crate::ctx::Ctx;
+use crate::error::{BorrowError, Error, Exception, Result};
+use crate::ffi::{self, CallInfo, RawValue, property};
+use crate::heap::{HostData, SMALL_DATA, drop_host_data, encoding};
+use crate::runtime::{DeferredJob, RuntimeInner};
+use crate::value::{FromJs, IntoJs, Object, Promise, Value, raw_values};
+
 pub use crate::value::{Constructor, Function};
-use crate::value::{FromJs, IntoArgs, IntoJs, Object, Promise, Value};
 
-// ─── Parameter wrappers ──────────────────────────────────────────────────
+// ─── Wrappers for parameters and functions ───────────────────────────────
 
-/// The `this` value of a call.
+/// `this`, as a parameter of a Rust function or in the arguments of a call.
+#[derive(Debug, Clone, Copy)]
 pub struct This<T>(pub T);
-/// All remaining arguments (or, when calling, arguments to spread).
+/// The rest of the arguments.
+#[derive(Debug, Clone)]
 pub struct Rest<T>(pub Vec<T>);
-/// An optional argument (`None` when missing / `undefined`).
+/// An argument that may be missing or `undefined`.
+#[derive(Debug, Clone, Copy)]
 pub struct Opt<T>(pub Option<T>);
-/// A parameter that is not converted: the raw value even when `undefined`.
+/// As the last parameter: fail if there are more arguments. Without it a function
+/// ignores them, as those of script do.
+#[derive(Debug, Clone, Copy)]
 pub struct Exhaustive;
-/// Wrap an `async fn` so its future is awaited on the runtime's executor and
-/// exposed to JavaScript as a promise.
+/// A function that returns a future, which script sees as a promise. The runtime's
+/// executor runs the future; see [`Ctx::spawn`].
 pub struct Async<F>(pub F);
-/// Wrap a Rust function so it can be converted into a JavaScript function
-/// with `IntoJs` (`exports.export("name", Func::from(f))`).
+/// A Rust function that converts to a JavaScript one, for where [`IntoJs`] is
+/// needed: `exports.export("add", Func::from(|a: f64, b: f64| a + b))`.
 pub struct Func<F, P>(pub F, PhantomData<P>);
-/// A `FnMut` closure; calling it re-entrantly is an error.
+/// A `FnMut`. It is an error for it to call itself.
 pub struct MutFn<F>(RefCell<F>);
-/// A `FnOnce` closure; calling it twice is an error.
+/// A `FnOnce`. It is an error to call it twice.
 pub struct OnceFn<F>(Cell<Option<F>>);
 
-impl<T> core::ops::Deref for This<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
+macro_rules! deref {
+    ($($t:ident => $target:ty;)*) => {$(
+        impl<T> Deref for $t<T> {
+            type Target = $target;
+            fn deref(&self) -> &$target {
+                &self.0
+            }
+        }
+        impl<T> DerefMut for $t<T> {
+            fn deref_mut(&mut self) -> &mut $target {
+                &mut self.0
+            }
+        }
+        impl<T> From<$target> for $t<T> {
+            fn from(value: $target) -> Self {
+                $t(value)
+            }
+        }
+    )*};
 }
-impl<T> core::ops::DerefMut for This<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
-impl<T> core::ops::Deref for Rest<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Vec<T> {
-        &self.0
-    }
-}
-impl<T> core::ops::DerefMut for Rest<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.0
-    }
-}
-impl<T> core::ops::Deref for Opt<T> {
-    type Target = Option<T>;
-    fn deref(&self) -> &Option<T> {
-        &self.0
-    }
-}
-impl<T> From<Vec<T>> for Rest<T> {
-    fn from(v: Vec<T>) -> Self {
-        Rest(v)
-    }
-}
-impl<T> From<Option<T>> for Opt<T> {
-    fn from(v: Option<T>) -> Self {
-        Opt(v)
-    }
+deref! {
+    This => T;
+    Rest => Vec<T>;
+    Opt => Option<T>;
 }
 
 impl<F, P> Func<F, P> {
@@ -87,7 +94,7 @@ impl<F, P> Func<F, P> {
 }
 impl<F, P> From<F> for Func<F, P> {
     fn from(f: F) -> Self {
-        Func(f, PhantomData)
+        Func::new(f)
     }
 }
 impl<F> MutFn<F> {
@@ -116,40 +123,36 @@ where
     F: IntoJsFunc<'js, P> + 'js,
 {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        Ok(Function::new(*ctx, self.0)?.into_value())
+        Function::new(*ctx, self.0).map(Function::into_value)
     }
 }
 
-// ─── Args (outgoing) ─────────────────────────────────────────────────────
+// ─── Arguments for a call ────────────────────────────────────────────────
 
-/// Arguments for [`Function::call_arg`].
+/// The arguments of a call, for when their number is not known in advance. Else
+/// a tuple does: `function.call((1, "two"))`.
 pub struct Args<'js> {
-    pub(crate) ctx: Ctx<'js>,
-    pub(crate) this: Option<Value<'js>>,
-    pub(crate) args: Vec<Value<'js>>,
+    ctx: Ctx<'js>,
+    this: Option<Value<'js>>,
+    args: SmallVec<[Value<'js>; 4]>,
 }
 
 impl<'js> Args<'js> {
     pub fn new(ctx: Ctx<'js>, capacity: usize) -> Self {
-        Args { ctx, this: None, args: Vec::with_capacity(capacity) }
-    }
-
-    pub fn new_unsized(ctx: Ctx<'js>) -> Self {
-        Args::new(ctx, 0)
+        Args { ctx, this: None, args: SmallVec::with_capacity(capacity) }
     }
 
     pub fn push_arg<T: IntoJs<'js>>(&mut self, arg: T) -> Result<()> {
-        self.args.push(arg.into_js(&self.ctx)?);
+        let arg = arg.into_js(&self.ctx)?;
+        self.args.push(arg);
         Ok(())
     }
 
     pub fn push_args<T: IntoJs<'js>, I: IntoIterator<Item = T>>(&mut self, args: I) -> Result<()> {
-        for arg in args {
-            self.push_arg(arg)?;
-        }
-        Ok(())
+        args.into_iter().try_for_each(|arg| self.push_arg(arg))
     }
 
+    /// Set `this`, which is `undefined` otherwise.
     pub fn this<T: IntoJs<'js>>(&mut self, this: T) -> Result<()> {
         self.this = Some(this.into_js(&self.ctx)?);
         Ok(())
@@ -158,7 +161,6 @@ impl<'js> Args<'js> {
     pub fn len(&self) -> usize {
         self.args.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.args.is_empty()
     }
@@ -169,13 +171,7 @@ impl<'js> Args<'js> {
     }
 }
 
-impl<'js> IntoArgs<'js> for Args<'js> {
-    fn into_args(self, _ctx: &Ctx<'js>) -> Result<Args<'js>> {
-        Ok(self)
-    }
-}
-
-/// One element of an argument tuple: a plain value, [`This`] or [`Rest`].
+/// One argument in a tuple: a value, [`This`], or [`Rest`] for any number of them.
 pub trait IntoArg<'js> {
     fn into_arg(self, args: &mut Args<'js>) -> Result<()>;
 }
@@ -196,159 +192,89 @@ impl<'js, T: IntoJs<'js>> IntoArg<'js> for Rest<T> {
     }
 }
 
-impl<'js> IntoArgs<'js> for () {
-    fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>> {
-        Ok(Args::new(*ctx, 0))
+/// The arguments of a call: a tuple of [`IntoArg`], or [`Args`].
+pub trait IntoArgs<'js>: Sized {
+    fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>>;
+
+    /// Call `function` with these arguments.
+    fn apply<R: FromJs<'js>>(self, function: &Function<'js>) -> Result<R> {
+        function.call(self)
     }
 }
 
-macro_rules! impl_into_args {
-    ($($t:ident),*) => {
-        impl<'js, $($t: IntoArg<'js>),*> IntoArgs<'js> for ($($t,)*) {
-            #[allow(non_snake_case)]
-            fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>> {
-                let ($($t,)*) = self;
-                let mut args = Args::new(*ctx, 0);
-                $($t.into_arg(&mut args)?;)*
-                Ok(args)
-            }
-        }
-    };
+impl<'js> IntoArgs<'js> for Args<'js> {
+    fn into_args(self, _ctx: &Ctx<'js>) -> Result<Args<'js>> {
+        Ok(self)
+    }
 }
-impl_into_args!(A);
-impl_into_args!(A, B);
-impl_into_args!(A, B, C);
-impl_into_args!(A, B, C, D);
-impl_into_args!(A, B, C, D, E);
-impl_into_args!(A, B, C, D, E, G);
-impl_into_args!(A, B, C, D, E, G, H);
-impl_into_args!(A, B, C, D, E, G, H, I);
 
-// ─── Params (incoming) ───────────────────────────────────────────────────
+// ─── Parameters of a Rust function ───────────────────────────────────────
 
-/// The arguments of a call into a host function.
-pub struct Params<'js> {
+/// One call from script, and which of its arguments are taken already.
+pub struct Params<'a, 'js> {
     ctx: Ctx<'js>,
-    this: LazyValue<'js>,
-    function: LazyValue<'js>,
-    new_target: Value<'js>,
-    args: Vec<Value<'js>>,
+    call: &'a CallInfo,
+    requirement: ParamRequirement,
     index: usize,
 }
 
-/// A value JSC keeps alive for the duration of a host call, rooted by us
-/// only when a callback actually asks for it (`this` / `function`).
-struct LazyValue<'js> {
-    raw: ffi::JSValueRef,
-    value: std::cell::OnceCell<Value<'js>>,
-}
-
-impl<'js> LazyValue<'js> {
-    fn owned(value: Value<'js>) -> Self {
-        let raw = value.as_raw();
-        LazyValue { raw, value: std::cell::OnceCell::from(value) }
-    }
-
-    /// # Safety
-    /// `raw` must stay alive for as long as the `LazyValue` does.
-    unsafe fn borrowed(raw: ffi::JSValueRef) -> Self {
-        LazyValue { raw, value: std::cell::OnceCell::new() }
-    }
-
-    fn get(&self, ctx: Ctx<'js>) -> &Value<'js> {
-        // SAFETY: `raw` is live per the `borrowed` contract.
-        self.value.get_or_init(|| unsafe { Value::from_raw(ctx, self.raw) })
-    }
-}
-
-impl<'js> Params<'js> {
-    pub fn new(ctx: Ctx<'js>, this: Value<'js>, function: Value<'js>, args: Vec<Value<'js>>) -> Self {
-        let new_target = Value::new_undefined(ctx);
-        Params { ctx, this: LazyValue::owned(this), function: LazyValue::owned(function), new_target, args, index: 0 }
-    }
-
-    /// # Safety
-    /// `this` and `function` must stay alive for the lifetime of the `Params`
-    /// (they do inside a host-function callback: JSC holds them on the
-    /// calling frame).
-    pub(crate) unsafe fn from_borrowed(ctx: Ctx<'js>, this: ffi::JSValueRef, function: ffi::JSValueRef, args: Vec<Value<'js>>) -> Self {
-        let new_target = Value::new_undefined(ctx);
-        // SAFETY: forwarded from the caller.
-        let (this, function) = unsafe { (LazyValue::borrowed(this), LazyValue::borrowed(function)) };
-        Params { ctx, this, function, new_target, args, index: 0 }
-    }
-
-    pub fn with_new_target(mut self, new_target: Value<'js>) -> Self {
-        self.new_target = new_target;
-        self
-    }
-
+impl<'js> Params<'_, 'js> {
     pub fn ctx(&self) -> &Ctx<'js> {
         &self.ctx
     }
 
-    pub fn this(&self) -> &Value<'js> {
-        self.this.get(self.ctx)
+    #[inline]
+    fn value(&self, raw: RawValue) -> Value<'js> {
+        // SAFETY: the values of a call live until it returns.
+        unsafe { Value::from_raw(self.ctx, raw) }
     }
 
-    pub fn function(&self) -> &Value<'js> {
-        self.function.get(self.ctx)
+    pub fn this(&self) -> Value<'js> {
+        self.value(self.call.this_value)
     }
-
-    pub fn new_target(&self) -> &Value<'js> {
-        &self.new_target
+    /// The function that script called.
+    pub fn function(&self) -> Value<'js> {
+        self.value(self.call.callee)
     }
-
+    /// `new.target`, which is `undefined` in a call without `new`.
+    pub fn new_target(&self) -> Value<'js> {
+        self.value(self.call.new_target)
+    }
     pub fn is_constructor(&self) -> bool {
-        !self.new_target.is_undefined()
+        self.call.new_target != encoding::UNDEFINED
     }
 
+    /// How many arguments the call has.
     pub fn len(&self) -> usize {
-        self.args.len()
+        self.call.argument_count
     }
-
     pub fn is_empty(&self) -> bool {
-        self.args.is_empty()
+        self.len() == 0
     }
-
-    /// Number of arguments not yet consumed.
+    /// How many are not taken yet.
     pub fn remaining(&self) -> usize {
-        self.args.len().saturating_sub(self.index)
+        self.len() - self.index
     }
 
-    /// Take the next argument, if any.
+    /// Take the next argument.
+    #[inline]
     pub fn take(&mut self) -> Option<Value<'js>> {
-        let slot = self.args.get_mut(self.index)?;
-        // Move the argument out (each is handed to exactly one parameter)
-        // rather than cloning it, which would re-root it in the GC.
-        let value = core::mem::replace(slot, Value::new_undefined(self.ctx));
-        self.index += 1;
-        Some(value)
-    }
-
-    /// Take all remaining arguments.
-    pub fn take_rest(&mut self) -> Vec<Value<'js>> {
-        let start = self.index.min(self.args.len());
-        self.index = self.args.len();
-        self.args.drain(start..).collect()
-    }
-
-    pub fn check_params(&self, requirement: ParamRequirement) -> Result<()> {
-        let given = self.args.len();
-        if given < requirement.min {
-            return Err(Error::NumArgs {
-                expected: requirement.min..requirement.max.map(|m| m + 1).unwrap_or(usize::MAX),
-                given,
-            });
+        if self.remaining() == 0 {
+            return None;
         }
-        Ok(())
+        // SAFETY: the call has more arguments than `index`.
+        let raw = unsafe { *self.call.arguments.add(self.index) };
+        self.index += 1;
+        Some(self.value(raw))
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// How many arguments a function takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamRequirement {
+    /// Also the `length` of the function.
     pub min: usize,
-    /// `None` = unbounded.
+    /// `None` if there is no limit.
     pub max: Option<usize>,
 }
 
@@ -376,436 +302,429 @@ impl ParamRequirement {
     }
 }
 
-/// A type that can be extracted from the parameters of a host function.
+/// What a Rust function can have as a parameter: every type that implements
+/// [`FromJs`], [`Ctx`], and the wrappers in this module.
+///
+/// A missing argument converts from `undefined`, as in script. If that fails, the
+/// error tells how many arguments the function needs.
 pub trait FromParam<'js>: Sized {
     fn param_requirement() -> ParamRequirement;
-    fn from_param(params: &mut Params<'js>) -> Result<Self>;
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self>;
 }
 
 impl<'js> FromParam<'js> for Ctx<'js> {
     fn param_requirement() -> ParamRequirement {
         ParamRequirement::none()
     }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        Ok(*params.ctx())
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        Ok(params.ctx)
     }
 }
-
-impl<'js, T: FromJs<'js>> FromParam<'js> for This<T> {
-    fn param_requirement() -> ParamRequirement {
-        ParamRequirement::none()
-    }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        let ctx = *params.ctx();
-        Ok(This(T::from_js(&ctx, params.this().clone())?))
-    }
-}
-
-impl<'js, T: FromJs<'js>> FromParam<'js> for Rest<T> {
-    fn param_requirement() -> ParamRequirement {
-        ParamRequirement::any()
-    }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        let ctx = *params.ctx();
-        params.take_rest().into_iter().map(|v| T::from_js(&ctx, v)).collect::<Result<Vec<T>>>().map(Rest)
-    }
-}
-
-impl<'js, T: FromJs<'js>> FromParam<'js> for Opt<T> {
-    fn param_requirement() -> ParamRequirement {
-        ParamRequirement::optional()
-    }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        let ctx = *params.ctx();
-        match params.take() {
-            Some(v) if !v.is_undefined() => Ok(Opt(Some(T::from_js(&ctx, v)?))),
-            _ => Ok(Opt(None)),
-        }
-    }
-}
-
-impl<'js> FromParam<'js> for Exhaustive {
-    fn param_requirement() -> ParamRequirement {
-        ParamRequirement::none()
-    }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        if params.remaining() > 0 {
-            return Err(Error::TooManyArgs);
-        }
-        Ok(Exhaustive)
-    }
-}
-
 impl<'js, T: FromJs<'js>> FromParam<'js> for T {
     fn param_requirement() -> ParamRequirement {
         ParamRequirement::single()
     }
-    fn from_param(params: &mut Params<'js>) -> Result<Self> {
-        let ctx = *params.ctx();
-        let value = params.take().unwrap_or_else(|| Value::new_undefined(ctx));
-        T::from_js(&ctx, value)
+    #[inline]
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        let ctx = params.ctx;
+        if let Some(value) = params.take() {
+            return T::from_js(&ctx, value);
+        }
+        T::from_js(&ctx, Value::new_undefined(ctx)).map_err(|error| match error {
+            Error::FromJs { .. } => {
+                Error::NumArgs { min: params.requirement.min, max: params.requirement.max, given: params.len() }
+            }
+            error => error,
+        })
+    }
+}
+impl<'js, T: FromJs<'js>> FromParam<'js> for This<T> {
+    fn param_requirement() -> ParamRequirement {
+        ParamRequirement::none()
+    }
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        T::from_js(&params.ctx, params.this()).map(This)
+    }
+}
+impl<'js, T: FromJs<'js>> FromParam<'js> for Opt<T> {
+    fn param_requirement() -> ParamRequirement {
+        ParamRequirement::optional()
+    }
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        match params.take() {
+            Some(value) if !value.is_undefined() => T::from_js(&params.ctx, value).map(|value| Opt(Some(value))),
+            _ => Ok(Opt(None)),
+        }
+    }
+}
+impl<'js, T: FromJs<'js>> FromParam<'js> for Rest<T> {
+    fn param_requirement() -> ParamRequirement {
+        ParamRequirement::any()
+    }
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        let mut rest = Vec::with_capacity(params.remaining());
+        while let Some(value) = params.take() {
+            rest.push(T::from_js(&params.ctx, value)?);
+        }
+        Ok(Rest(rest))
+    }
+}
+impl<'js> FromParam<'js> for Exhaustive {
+    fn param_requirement() -> ParamRequirement {
+        ParamRequirement::none()
+    }
+    fn from_param(params: &mut Params<'_, 'js>) -> Result<Self> {
+        if params.remaining() > 0 { Err(Error::TooManyArgs) } else { Ok(Exhaustive) }
     }
 }
 
-/// A Rust callable that can be exposed to JavaScript. Implemented for every
-/// `Fn(A, B, …) -> R` whose parameters implement [`FromParam`] and whose
-/// return implements [`IntoJs`] (`Result<T>` included); for [`MutFn`] / [`OnceFn`] wrappers
-/// of `FnMut` / `FnOnce`; and for [`Async`] wrappers of functions returning
-/// futures.
+/// What [`Function::new`] takes: any `Fn` whose parameters implement [`FromParam`]
+/// and whose result implements [`IntoJs`], such as a `Result`. Also a [`MutFn`],
+/// [`OnceFn`] or [`Async`] around one.
+///
+/// `P` is the tuple of the parameters. It tells the implementations for different
+/// numbers of parameters apart.
 pub trait IntoJsFunc<'js, P> {
     fn param_requirements() -> ParamRequirement;
-    fn call(&self, params: Params<'js>) -> Result<Value<'js>>;
+    fn call(&self, params: Params<'_, 'js>) -> Result<Value<'js>>;
 }
 
-macro_rules! impl_into_js_func {
-    ($($p:ident),*) => {
-        impl<'js, Fun, R, $($p),*> IntoJsFunc<'js, ($($p,)*)> for Fun
-        where
-            Fun: Fn($($p),*) -> R,
-            R: IntoJs<'js>,
-            $($p: FromParam<'js>,)*
-        {
-            fn param_requirements() -> ParamRequirement {
-                ParamRequirement::none()$(.combine(<$p as FromParam<'js>>::param_requirement()))*
-            }
-
-            #[allow(non_snake_case, unused_mut, unused_variables)]
-            fn call(&self, mut params: Params<'js>) -> Result<Value<'js>> {
-                let ctx = *params.ctx();
-                $(let $p = <$p as FromParam<'js>>::from_param(&mut params)?;)*
-                (self)($($p),*).into_js(&ctx)
+macro_rules! for_tuples {
+    ($($t:ident)*) => {
+        impl<'js, $($t: IntoArg<'js>),*> IntoArgs<'js> for ($($t,)*) {
+            #[allow(non_snake_case, unused_mut)]
+            #[inline]
+            fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>> {
+                let ($($t,)*) = self;
+                let mut args = Args::new(*ctx, 0);
+                $($t.into_arg(&mut args)?;)*
+                Ok(args)
             }
         }
 
-        impl<'js, Fun, R, $($p),*> IntoJsFunc<'js, ($($p,)*)> for MutFn<Fun>
-        where
-            Fun: FnMut($($p),*) -> R,
-            R: IntoJs<'js>,
-            $($p: FromParam<'js>,)*
-        {
-            fn param_requirements() -> ParamRequirement {
-                ParamRequirement::none()$(.combine(<$p as FromParam<'js>>::param_requirement()))*
-            }
-
-            #[allow(non_snake_case, unused_mut, unused_variables)]
-            fn call(&self, mut params: Params<'js>) -> Result<Value<'js>> {
-                let ctx = *params.ctx();
-                let mut f = self.0.try_borrow_mut().map_err(|_| Error::FunctionBorrow(BorrowError::AlreadyBorrowed))?;
-                $(let $p = <$p as FromParam<'js>>::from_param(&mut params)?;)*
-                (&mut *f)($($p),*).into_js(&ctx)
+        into_js_func! { [$($t)*] Fun, [R: IntoJs<'js>,] [Fun: Fn($($t),*) -> R]:
+            this, params => { {} ($($t),*) => this($($t),*).into_js(&params.ctx) }
+        }
+        into_js_func! { [$($t)*] MutFn<Fun>, [R: IntoJs<'js>,] [Fun: FnMut($($t),*) -> R]:
+            this, params => {
+                { let mut f = this.0.try_borrow_mut().map_err(|_| Error::FunctionBorrow(BorrowError::AlreadyBorrowed))?; }
+                ($($t),*) => f($($t),*).into_js(&params.ctx)
             }
         }
-
-        impl<'js, Fun, R, $($p),*> IntoJsFunc<'js, ($($p,)*)> for OnceFn<Fun>
-        where
-            Fun: FnOnce($($p),*) -> R,
-            R: IntoJs<'js>,
-            $($p: FromParam<'js>,)*
-        {
-            fn param_requirements() -> ParamRequirement {
-                ParamRequirement::none()$(.combine(<$p as FromParam<'js>>::param_requirement()))*
-            }
-
-            #[allow(non_snake_case, unused_mut, unused_variables)]
-            fn call(&self, mut params: Params<'js>) -> Result<Value<'js>> {
-                let ctx = *params.ctx();
-                let f = self.0.take().ok_or(Error::FunctionBorrow(BorrowError::AlreadyUsed))?;
-                $(let $p = <$p as FromParam<'js>>::from_param(&mut params)?;)*
-                f($($p),*).into_js(&ctx)
+        into_js_func! { [$($t)*] OnceFn<Fun>, [R: IntoJs<'js>,] [Fun: FnOnce($($t),*) -> R]:
+            this, params => {
+                { let f = this.0.take().ok_or(Error::FunctionBorrow(BorrowError::AlreadyUsed))?; }
+                ($($t),*) => f($($t),*).into_js(&params.ctx)
             }
         }
-
-        impl<'js, Fun, Fut, R, $($p),*> IntoJsFunc<'js, ($($p,)*)> for Async<Fun>
-        where
-            Fun: Fn($($p),*) -> Fut,
-            Fut: Future<Output = R> + 'js,
-            R: IntoJs<'js> + 'js,
-            $($p: FromParam<'js>,)*
-        {
-            fn param_requirements() -> ParamRequirement {
-                ParamRequirement::none()$(.combine(<$p as FromParam<'js>>::param_requirement()))*
-            }
-
-            #[allow(non_snake_case, unused_mut, unused_variables)]
-            fn call(&self, mut params: Params<'js>) -> Result<Value<'js>> {
-                let ctx = *params.ctx();
-                $(let $p = <$p as FromParam<'js>>::from_param(&mut params)?;)*
-                let future = (self.0)($($p),*);
-                let (promise, resolve, reject) = Promise::new(&ctx)?;
-                ctx.spawn(async move {
-                    match future.await.into_js(&ctx) {
-                        Ok(value) => {
-                            let _ = resolve.call::<_, ()>((value,));
-                        }
-                        Err(error) => {
-                            let value = error.throw(&ctx);
-                            let _ = reject.call::<_, ()>((value,));
-                        }
-                    }
-                });
-                Ok(promise.into_value())
+        into_js_func! { [$($t)*] Async<Fun>, [Fut: Future<Output = R> + 'js, R: IntoJs<'js> + 'js,] [Fun: Fn($($t),*) -> Fut]:
+            this, params => {
+                {} ($($t),*) => Promise::from_future(params.ctx, (this.0)($($t),*)).map(Promise::into_value)
             }
         }
     };
 }
-impl_into_js_func!();
-impl_into_js_func!(A);
-impl_into_js_func!(A, B);
-impl_into_js_func!(A, B, C);
-impl_into_js_func!(A, B, C, D);
-impl_into_js_func!(A, B, C, D, E);
-impl_into_js_func!(A, B, C, D, E, G);
-impl_into_js_func!(A, B, C, D, E, G, H);
-impl_into_js_func!(A, B, C, D, E, G, H, I);
+macro_rules! into_js_func {
+    ([$($p:ident)*] $fun:ty, [$($generics:tt)*] [$($bound:tt)*]:
+        $this:ident, $params:ident => { { $($before:tt)* } ($($arg:ident),*) => $body:expr }) => {
+        impl<'js, Fun, $($p: FromParam<'js>,)* $($generics)*> IntoJsFunc<'js, ($($p,)*)> for $fun
+        where
+            $($bound)*
+        {
+            fn param_requirements() -> ParamRequirement {
+                const { ParamRequirement::none() }$(.combine($p::param_requirement()))*
+            }
 
-// ─── Registry + trampoline ───────────────────────────────────────────────
-
-pub(crate) type ErasedFn = dyn Fn(Params<'static>) -> Result<Value<'static>>;
-
-thread_local! {
-    static FUNCTIONS: RefCell<HashMap<usize, Rc<ErasedFn>>> = RefCell::new(HashMap::new());
-    /// A panic raised inside a host callback. Unwinding cannot cross the C
-    /// frames of JavaScriptCore, so the trampoline catches it, throws a JS
-    /// exception to unwind the JS side, and the Rust entry point that called
-    /// into JS resumes the panic once control is back (like rquickjs).
-    static PENDING_PANIC: RefCell<Option<Box<dyn core::any::Any + Send>>> = const { RefCell::new(None) };
-}
-
-/// Resume a panic captured in a host callback, if any.
-pub(crate) fn resume_pending_panic() {
-    if let Some(payload) = PENDING_PANIC.with(|p| p.borrow_mut().take()) {
-        std::panic::resume_unwind(payload);
-    }
-}
-
-pub(crate) fn current_inner() -> Option<&'static RuntimeInner> {
-    let ptr = CURRENT.with(|c| c.get());
-    // SAFETY: set when the thread's runtime is created and never cleared
-    // (the VM is process-lifetime); callbacks only run on that thread.
-    unsafe { ptr.as_ref() }
-}
-
-pub(crate) unsafe extern "C" fn host_function_trampoline(
-    _ctx: ffi::JSContextRef,
-    function: ffi::JSObjectRef,
-    this_object: ffi::JSObjectRef,
-    argument_count: usize,
-    arguments: *const ffi::JSValueRef,
-    exception: *mut ffi::JSValueRef,
-) -> ffi::JSValueRef {
-    let Some(inner) = current_inner() else {
-        return core::ptr::null();
-    };
-    let ctx: Ctx<'static> = Ctx::from_inner(inner);
-    let Some(callback) = FUNCTIONS.with(|f| f.borrow().get(&(function as usize)).cloned()) else {
-        let error = ctx.new_error("rbun: host function is no longer registered");
-        // SAFETY: valid out pointer.
-        unsafe { *exception = error.as_raw() };
-        core::mem::forget(error);
-        return core::ptr::null();
-    };
-
-    // SAFETY: JSC passes `argument_count` live values.
-    let args: Vec<Value<'static>> = (0..argument_count)
-        .map(|i| unsafe { Value::from_raw(ctx, *arguments.add(i)) })
-        .collect();
-    // SAFETY: `this_object` / `function` stay alive on JSC's calling frame
-    // until we return, so `Params` roots them only on demand.
-    let params = unsafe { Params::from_borrowed(ctx, this_object as ffi::JSValueRef, function as ffi::JSValueRef, args) };
-
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(params)));
-    let result = match result {
-        Ok(result) => result,
-        Err(payload) => {
-            PENDING_PANIC.with(|p| *p.borrow_mut() = Some(payload));
-            Err(crate::Exception::throw_message(&ctx, "rbun: host function panicked"))
+            #[allow(non_snake_case, unused_mut)]
+            #[inline]
+            fn call(&self, mut $params: Params<'_, 'js>) -> Result<Value<'js>> {
+                let $this = self;
+                $($before)*
+                $(let $arg = $p::from_param(&mut $params)?;)*
+                $body
+            }
         }
     };
-    match result {
-        Ok(value) => {
-            // Dropping releases our protection; the raw value goes straight
-            // back to JSC (and sits on the machine stack, which the GC scans
-            // conservatively), so it cannot be collected in between.
-            let raw = value.as_raw();
-            drop(value);
-            raw
-        }
-        Err(error) => {
-            let thrown = error.throw(&ctx);
-            let raw = thrown.as_raw();
-            drop(thrown);
-            // SAFETY: valid out pointer.
-            unsafe { *exception = raw };
-            core::ptr::null()
+}
+for_tuples!();
+for_tuples!(A);
+for_tuples!(A B);
+for_tuples!(A B C);
+for_tuples!(A B C D);
+for_tuples!(A B C D E);
+for_tuples!(A B C D E F);
+for_tuples!(A B C D E F G);
+for_tuples!(A B C D E F G H);
+for_tuples!(A B C D E F G H I);
+for_tuples!(A B C D E F G H I J);
+
+// ─── Calls from script ───────────────────────────────────────────────────
+
+/// Run Rust code that script or Bun called through a C function. Its panic goes
+/// into [`RuntimeInner::panic`], because it cannot unwind through their frames.
+pub(crate) fn call_host<'js, R>(inner: &'static RuntimeInner, run: impl FnOnce(Ctx<'js>) -> R) -> Option<R> {
+    let _entered = inner.enter();
+    match catch_unwind(AssertUnwindSafe(|| run(Ctx::from_inner(inner)))) {
+        Ok(result) => Some(result),
+        Err(panic) => {
+            // The first one is the cause.
+            let first = inner.panic.take().unwrap_or(panic);
+            inner.panic.set(Some(first));
+            None
         }
     }
 }
 
-/// The [`Ctx`] of the runtime on this thread (for generated code that needs
-/// a context inside a constructor closure).
-pub fn current_ctx<'js>() -> Result<Ctx<'js>> {
-    match current_inner() {
-        // SAFETY: the runtime is process-lifetime on its thread; shortening
-        // `'static` to the caller's `'js` is sound.
-        Some(inner) => Ok(Ctx::from_inner(unsafe { &*(inner as *const RuntimeInner) })),
-        None => Err(Error::Unknown),
-    }
+/// What the cell of a function owns.
+#[repr(C)]
+struct HostFunction<F> {
+    host: HostData,
+    inner: &'static RuntimeInner,
+    f: F,
 }
 
-/// Register `callback` for a fresh host function object and return it.
-pub(crate) fn make_host_function<'js>(ctx: Ctx<'js>, callback: Rc<dyn Fn(Params<'js>) -> Result<Value<'js>> + 'js>) -> Function<'js> {
-    let name = JsString::new("");
-    // SAFETY: valid context.
-    let raw = unsafe { ffi::JSObjectMakeFunctionWithCallback(ctx.raw(), name.as_raw(), Some(host_function_trampoline)) };
-    // Permanent protection so the registry key stays valid.
-    // SAFETY: fresh object.
-    unsafe { ffi::JSValueProtect(ctx.raw(), raw as ffi::JSValueRef) };
-    // SAFETY: lifetime erasure. The runtime (and therefore everything a
-    // `'js` closure may borrow) is process-lifetime on its thread, and the
-    // registry is thread-local, so no callback can outlive its runtime.
-    let callback: Rc<ErasedFn> = unsafe { core::mem::transmute(callback) };
-    FUNCTIONS.with(|f| f.borrow_mut().insert(raw as usize, callback));
-    // SAFETY: fresh object.
-    Function(Object(unsafe { Value::from_raw(ctx, raw as ffi::JSValueRef) }))
+/// The [`ffi::CallFn`] of a [`HostFunction`].
+unsafe extern "C" fn call_function<'js, F, P>(data: *mut c_void, call: *const CallInfo, exception: *mut RawValue) -> RawValue
+where
+    F: IntoJsFunc<'js, P> + 'js,
+{
+    // SAFETY: the data of the function that script called, which is alive.
+    let function = unsafe { &*data.cast::<HostFunction<F>>() };
+    // SAFETY: from the caller.
+    unsafe { answer_call(function.inner, call, exception, F::param_requirements(), &|params| function.f.call(params)) }
+}
+
+/// The part of a call that is the same for every function.
+///
+/// # Safety
+/// `call` and `exception` are those of an [`ffi::CallFn`].
+unsafe fn answer_call<'js>(
+    inner: &'static RuntimeInner,
+    call: *const CallInfo,
+    exception: *mut RawValue,
+    requirement: ParamRequirement,
+    f: &dyn Fn(Params<'_, 'js>) -> Result<Value<'js>>,
+) -> RawValue {
+    let answer = call_host(inner, |ctx: Ctx<'js>| {
+        // Script that makes many instances or functions in one go gets here
+        // without a turn of the event loop in between.
+        inner.heap.free_dead();
+        // SAFETY: valid during the call.
+        let call = unsafe { &*call };
+        f(Params { ctx, call, requirement, index: 0 }).map_err(|error| error.into_value(&ctx))
+    });
+    let ctx = Ctx::<'js>::from_inner(inner);
+    // The handles are released here, but the values stay alive: the collector
+    // also finds what is on the stack and in registers.
+    match answer {
+        Some(Ok(value)) => value.raw(),
+        Some(Err(error)) => {
+            // SAFETY: a valid out pointer.
+            unsafe { *exception = error.raw() };
+            encoding::UNDEFINED
+        }
+        None => {
+            // SAFETY: a valid out pointer.
+            unsafe { *exception = ctx.new_error("a Rust function panicked").raw() };
+            encoding::UNDEFINED
+        }
+    }
 }
 
 impl<'js> Function<'js> {
-    /// Create a JavaScript function from a Rust callable. The function (and
-    /// the closure) live as long as the runtime.
+    /// Make a function from a Rust one. Its `length` is the number of arguments it
+    /// needs. [`with_name`](Self::with_name) gives it a name.
     pub fn new<P, F>(ctx: Ctx<'js>, f: F) -> Result<Function<'js>>
     where
         F: IntoJsFunc<'js, P> + 'js,
     {
-        Ok(make_host_function(ctx, Rc::new(move |params| f.call(params))))
+        Function::new_named(ctx, "", f)
     }
 
-    /// Set the function's `name`.
+    pub(crate) fn new_named<P, F>(ctx: Ctx<'js>, name: &str, f: F) -> Result<Function<'js>>
+    where
+        F: IntoJsFunc<'js, P> + 'js,
+    {
+        Function::create(ctx, name, false, f)
+    }
+
+    fn create<P, F>(ctx: Ctx<'js>, name: &str, constructible: bool, f: F) -> Result<Function<'js>>
+    where
+        F: IntoJsFunc<'js, P> + 'js,
+    {
+        let host = HostData::new::<HostFunction<F>>(&ctx.inner.heap);
+        let data = Box::into_raw(Box::new(HostFunction { host, inner: ctx.inner, f }));
+        let length = u32::try_from(F::param_requirements().min).unwrap_or(u32::MAX);
+        // SAFETY: a live context. The function owns `data` from here on, whose type
+        // is that of `call_function`. What `f` borrows for `'js` outlives it, because
+        // the runtime is never freed.
+        ctx.check_value(|_| unsafe {
+            ffi::bun_embed_function_create(
+                ctx.global(),
+                name.as_ptr(),
+                name.len(),
+                length,
+                constructible,
+                data.cast(),
+                call_function::<'js, F, P>,
+                drop_host_data,
+            )
+        })
+        .map(|value| {
+            if size_of::<HostFunction<F>>() > SMALL_DATA {
+                ctx.report_memory(size_of::<HostFunction<F>>());
+            }
+            Function(Object(value))
+        })
+    }
+
+    /// Set `function.name`.
     pub fn set_name<N: AsRef<str>>(&self, name: N) -> Result<()> {
-        let set_name = self.ctx.function("setName")?;
-        set_name.call::<_, ()>((self, name.as_ref()))
+        let name = self.ctx().string(name.as_ref())?;
+        self.define_value(&crate::Atom::from_str(*self.ctx(), "name")?, &name, property::CONFIGURABLE)
     }
-
-    /// Set the function's `name`, builder style.
     pub fn with_name<N: AsRef<str>>(self, name: N) -> Result<Self> {
         self.set_name(name)?;
         Ok(self)
     }
 
-    /// Set the function's `length`.
+    /// Set `function.length`.
     pub fn set_length(&self, length: usize) -> Result<()> {
-        let set_length = self.ctx.function("setLength")?;
-        set_length.call::<_, ()>((self, length))
+        let length = length.into_js(self.ctx())?;
+        self.define_value(&crate::Atom::from_str(*self.ctx(), "length")?, &length, property::CONFIGURABLE)
     }
-
     pub fn with_length(self, length: usize) -> Result<Self> {
         self.set_length(length)?;
         Ok(self)
     }
 
+    /// `function.name`.
     pub fn name(&self) -> Result<std::string::String> {
-        self.0.get("name")
+        self.get("name")
     }
 
-    /// Call with the given arguments (`(a, b)` or `(This(x), a, b)`).
+    /// Call the function with a tuple of arguments, `(a, b)` or `(This(this), a, b)`.
+    ///
+    /// The promise reactions that the call leaves behind run before this returns,
+    /// unless this is inside a function that script called.
     pub fn call<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        let args = args.into_args(&self.ctx)?;
-        self.call_arg(args)
+        self.call_arg(args.into_args(self.ctx())?)
     }
 
+    /// Call the function with [`Args`].
     pub fn call_arg<R: FromJs<'js>>(&self, args: Args<'js>) -> Result<R> {
-        let raw_args: Vec<ffi::JSValueRef> = args.args.iter().map(|a| a.raw).collect();
-        let this = args.this.as_ref().map(|t| t.raw_object()).unwrap_or(core::ptr::null_mut());
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live function; args are live values.
-        let raw = unsafe {
-            ffi::JSObjectCallAsFunction(self.ctx.raw(), self.raw_object(), this, raw_args.len(), raw_args.as_ptr(), &mut exception)
-        };
-        resume_pending_panic();
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        // SAFETY: value from the C API.
-        let result = unsafe { Value::from_raw(self.ctx, raw) };
-        // Calls through the C API bypass bun's `EventLoop::run_callback`, so
-        // drain the microtasks a JS caller would have observed.
-        self.ctx.drain_microtasks();
-        R::from_js(&self.ctx, result)
+        let ctx = *self.ctx();
+        let raw = raw_values(&args.args);
+        let this = args.this.as_ref().map_or(encoding::UNDEFINED, Value::raw);
+        // SAFETY: a live context, function and arguments.
+        let result = ctx.check_script(|exception| unsafe {
+            ffi::bun_embed_call(ctx.global(), self.raw(), this, raw.as_ptr(), raw.len(), exception)
+        })?;
+        R::from_js(&ctx, result)
     }
 
-    /// Call with raw argument values (internal helper).
-    pub(crate) fn call_raw(&self, raw_args: &[ffi::JSValueRef]) -> Result<Value<'js>> {
-        let mut exception: ffi::JSValueRef = core::ptr::null();
-        // SAFETY: live function; args are live values.
-        let raw = unsafe {
-            ffi::JSObjectCallAsFunction(self.ctx.raw(), self.raw_object(), core::ptr::null_mut(), raw_args.len(), raw_args.as_ptr(), &mut exception)
-        };
-        resume_pending_panic();
-        if !exception.is_null() {
-            return Err(self.ctx.throw_raw(exception));
-        }
-        // SAFETY: value from the C API.
-        Ok(unsafe { Value::from_raw(self.ctx, raw) })
+    /// `new function(...args)`.
+    pub fn construct<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
+        let ctx = *self.ctx();
+        let args = args.into_args(&ctx)?;
+        let raw = raw_values(&args.args);
+        // SAFETY: a live context, function and arguments.
+        let result = ctx.check_script(|exception| unsafe {
+            ffi::bun_embed_construct(ctx.global(), self.raw(), raw.as_ptr(), raw.len(), exception)
+        })?;
+        R::from_js(&ctx, result)
     }
 
-    /// Queue a call to run as a pending job (see
-    /// [`Runtime::execute_pending_job`](crate::Runtime::execute_pending_job)).
+    /// Call the function later, when Rust next runs the event loop.
     pub fn defer<A: IntoArgs<'js>>(&self, args: A) -> Result<()> {
-        let args = args.into_args(&self.ctx)?;
+        let args = args.into_args(self.ctx())?;
         let function = self.clone();
-        let job: Box<dyn FnOnce() -> Result<()> + 'js> = Box::new(move || function.call_arg::<()>(args));
-        // SAFETY: lifetime erasure — the runtime (and the queue) is
-        // process-lifetime on this thread, so the job cannot outlive `'js`.
-        let job: crate::runtime::DeferredJob = unsafe { core::mem::transmute(job) };
-        self.ctx.inner.deferred.borrow_mut().push_back(job);
+        let job: Box<dyn FnOnce() -> Result<()> + 'js> = Box::new(move || function.call_arg(args));
+        // SAFETY: only the lifetime differs. The queue is part of the runtime, which
+        // is never freed.
+        let job: DeferredJob = unsafe { crate::ctx::change_lifetime(job) };
+        self.ctx().inner.deferred.borrow_mut().push_back(job);
+        // A driver may be waiting.
+        self.ctx().inner.executor.notify();
         Ok(())
     }
+}
 
-    /// `new this(...args)`.
-    pub fn construct<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        self.0.construct(args)
+// ─── Constructors ────────────────────────────────────────────────────────
+
+/// A function that makes an object, called with `new`.
+struct ConstructorFn<F>(F);
+
+impl<'js, F: IntoJsFunc<'js, P>, P> IntoJsFunc<'js, P> for ConstructorFn<F> {
+    fn param_requirements() -> ParamRequirement {
+        F::param_requirements()
     }
 
-    pub fn is_constructor(&self) -> bool {
-        self.0.is_constructor()
+    fn call(&self, params: Params<'_, 'js>) -> Result<Value<'js>> {
+        let ctx = params.ctx;
+        let (constructor, new_target) = (params.function(), params.new_target());
+        if new_target.is_undefined() {
+            let name = constructor.as_function().and_then(|constructor| ctx.quietly(|| constructor.name()));
+            let message = format!("Class constructor {} cannot be invoked without 'new'", name.unwrap_or_default());
+            return Err(Exception::throw_type(&ctx, &message));
+        }
+        let object = self.0.call(params)?.try_into_object().map_err(|value| {
+            Exception::throw_type(&ctx, &format!("A class constructor returned a value of type {}", value.type_name()))
+        })?;
+        // `class B extends A` calls `A` with `B` as the target.
+        if new_target.raw() != constructor.raw()
+            && let Some(new_target) = new_target.as_object()
+            && let Some(prototype) = new_target.get::<_, Value<'js>>(PredefinedAtom::Prototype)?.as_object()
+        {
+            object.set_prototype(Some(prototype))?;
+        }
+        Ok(object.into_value())
     }
 }
 
 impl<'js> Constructor<'js> {
-    /// A constructor for the class `C`: `f` receives the constructor
-    /// arguments and returns the instance (typically by converting a `C`
-    /// through [`Class::instance`](crate::Class::instance) via `IntoJs`).
-    /// Supports `class X extends C` through `new.target`.
+    /// A constructor for the class `C`. `f` gets the arguments and returns the
+    /// instance, for example as a [`Class<C>`](crate::Class). Classes of script can
+    /// extend it.
     pub fn new_class<C, F, P>(ctx: Ctx<'js>, f: F) -> Result<Self>
     where
         C: crate::class::JsClass<'js> + 'js,
         F: IntoJsFunc<'js, P> + 'js,
     {
-        let prototype = crate::class::Class::<C>::prototype(&ctx)?;
-        let prototype = match prototype {
-            Some(p) => p,
+        let prototype = match crate::Class::<C>::prototype(&ctx)? {
+            Some(prototype) => prototype,
             None => Object::new(ctx)?,
         };
-        Constructor::new_prototype(ctx, prototype, f)
+        let constructor = Constructor::new_prototype(ctx, prototype, f)?;
+        constructor.set_name(C::NAME)?;
+        Ok(constructor)
     }
 
-    /// A constructor whose instances get `prototype`; `f` builds the
-    /// instance object.
+    /// A constructor with this `prototype`. `f` gets the arguments and returns the
+    /// object, which should have the same prototype.
     pub fn new_prototype<F, P>(ctx: Ctx<'js>, prototype: Object<'js>, f: F) -> Result<Self>
     where
         F: IntoJsFunc<'js, P> + 'js,
     {
-        let factory = Function::new(ctx, f)?;
-        let make_class = ctx.function("makeClass")?;
-        let constructor: Function<'js> = make_class.call(("", factory, &prototype))?;
+        let constructor = Function::create(ctx, "", true, ConstructorFn(f))?;
+        let key = |name| crate::Atom::from_predefined(ctx, name);
+        constructor.define_value(&key(PredefinedAtom::Prototype)?, &prototype, 0)?;
+        prototype.define_value(
+            &key(PredefinedAtom::Constructor)?,
+            &constructor,
+            property::WRITABLE | property::CONFIGURABLE,
+        )?;
         Ok(Constructor(constructor))
     }
+}
 
-    /// `new this(...args)`.
-    pub fn construct<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        self.0.construct(args)
+impl core::fmt::Debug for Function<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_value().fmt(f)
     }
-
-    pub fn call<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        self.0.call(args)
+}
+impl core::fmt::Debug for Constructor<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_value().fmt(f)
     }
 }

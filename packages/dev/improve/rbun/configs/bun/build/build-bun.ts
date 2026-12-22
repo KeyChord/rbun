@@ -2,12 +2,12 @@
  * Build the vendored Bun and link libbun_embed.dylib.
  *
  * Requirements (macOS): brew install llvm@23 automake ccache cmake coreutils
- * gnu-sed go icu4c libiconv libtool ninja pkg-config ruby, rustup (the
- * pinned nightly in packages/com/github/oven-sh/bun/dist/rust-toolchain.toml is installed on demand),
- * and a release `bun` on PATH.
+ * gnu-sed go icu4c libiconv libtool pkg-config ruby xz, rustup (the pinned
+ * nightly in packages/com/github/oven-sh/bun/dist/rust-toolchain.toml is
+ * installed on demand), and a release `bun` on PATH. Without `xz` the build
+ * fails to download the macOS SDK.
  */
 
-import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "../../../../../../..");
@@ -61,29 +61,26 @@ function buildEnv(): Record<string, string | undefined> {
   // Bun's build processes so GitHub still publishes against rbun's commit.
   env.GITHUB_SHA = sha;
   env.BUILDKITE_COMMIT = sha;
-  // Upstream pins `codegen-units = 1` for its shipped binary; we only consume the
-  // dylib locally, so trade a little codegen quality for a much faster build.
-  // (LTO is unaffected: bun's build already sets CARGO_PROFILE_RELEASE_LTO for
-  // its cross-language ThinLTO link.) Env overrides the manifest, so the
-  // vendored Cargo.toml stays pristine.
-  if (!process.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS) {
-    env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
-  }
   return env;
 }
 
-/** Extra flags are forwarded to bun's `scripts/build.ts` (e.g. `--profile=debug-no-asan`). */
+/**
+ * `buildArgs` go to Bun's `scripts/build.ts` (`-j4`, `--osx-deployment-target=13.0`),
+ * except `--symbols`, which keeps the dylib's local symbols for a profiler or debugger.
+ */
 export async function buildBun(buildArgs: string[] = []): Promise<void> {
   const env = buildEnv();
 
   run(VENDOR_BIN, ["generate"]);
 
-  if (!fs.existsSync(path.join(DIST_DIR, "node_modules"))) {
-    run("bun", ["install"], { cwd: DIST_DIR, env });
-  }
+  // Quick when nothing is missing.
+  run("bun", ["install", "--frozen-lockfile"], { cwd: DIST_DIR, env });
 
-  run("bun", ["scripts/build.ts", "--profile=release", "--canary=off", ...buildArgs], { cwd: DIST_DIR, env });
-  run("bun", ["scripts/embed-dylib.ts"], { cwd: DIST_DIR, env });
+  // What CI publishes is compiled as Bun ships it, one codegen unit per crate.
+  // Elsewhere, 16 build much faster and leave more for the next link to reuse.
+  const setsUnits = buildArgs.some((arg) => arg.startsWith("--rust-codegen-units"));
+  const units = process.env.CI || setsUnits ? [] : ["--rust-codegen-units=16"];
+  run("bun", ["scripts/embed-dylib.ts", ...units, ...buildArgs], { cwd: DIST_DIR, env });
 
   console.log(`built ${path.join(DIST_DIR, "build/release/libbun_embed.dylib")}`);
 }

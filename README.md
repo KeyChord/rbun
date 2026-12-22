@@ -11,9 +11,10 @@ on [rquickjs](https://docs.rs/rquickjs): `Runtime` / `Context` / `Ctx`,
 `Persistent`, `async_with!`, `Promise::into_future`, `serde`, …
 
 The engine is JavaScriptCore with Bun's event loop, module loader (TypeScript,
-JSX, `node:*`, `bun:*`, `node_modules`), and Bun / Node runtime APIs. Values
-are handled through JavaScriptCore's public C API; the runtime is Bun's own
-Rust code (Bun ≥ 1.4 is written in Rust) linked as `libbun_embed.dylib`.
+JSX, `node:*`, `bun:*`, `node_modules`), and Bun / Node runtime APIs. It is
+Bun's own code, linked as `libbun_embed.dylib` with a small C ABI on top: a part
+of JavaScriptCore's public C API, and rbun's own functions where that is slow or
+cannot do what is needed.
 
 rbun is the JavaScript runtime embedded in
 [Chord](https://github.com/KeyChord/Chord).
@@ -22,16 +23,17 @@ rbun is the JavaScript runtime embedded in
 
 - **macOS only.** Bun is linked as the shared library `libbun_embed.dylib`,
   and rbun's link step only produces the macOS dylib.
-- **Bun 1.4.5** is the pinned upstream revision (`oven-sh/bun` commit
-  `a7733435cf40`).
+- **Bun 1.5.0** is the pinned upstream revision (`oven-sh/bun` commit
+  `9749a871ac9f`).
 - **Rust crates:** [`rbun`](https://crates.io/crates/rbun) and
-  [`rbun-macros`](https://crates.io/crates/rbun-macros) are published as `0.2.0`.
-  The native Bun library is distributed separately.
+  [`rbun-macros`](https://crates.io/crates/rbun-macros). The native Bun library
+  is distributed separately.
 - **Prebuilt dylibs:** CI publishes `libbun_embed.dylib` as GitHub release
   assets for Apple Silicon (`aarch64`) and Intel (`x86_64`), targeting macOS 13
-  or newer. Both architectures build by default. The Intel job uses prebuilt
+  or newer. Each has a `.sha256` checksum file, and an `.inputs` file by which CI
+  tells whether the patches have changed since. The Intel job uses prebuilt
   LLVM tools from conda-forge because Homebrew no longer supplies an Intel
-  LLVM bottle. Each published dylib has a `.sha256` checksum file.
+  LLVM bottle.
 
 ## Using rbun
 
@@ -39,10 +41,13 @@ rbun is the JavaScript runtime embedded in
 
 ```toml
 [dependencies]
-rbun = "0.2.0"
+rbun = "0.3.0"
 ```
 
-The default `macro` feature provides `#[rbun::class]` and `#[rbun::methods]`.
+Two features are on by default. `macro` provides `#[rbun::class]`,
+`#[rbun::methods]` and the derive macros. `tokio` shares the thread fairly between
+Bun's event loop and tokio's.
+
 For local development, clone this repository and use
 `rbun = { path = "../rbun/crates/rbun" }` instead, as Chord does. The Bun
 submodule is only needed to build Bun itself.
@@ -53,15 +58,10 @@ rbun's build script links `libbun_embed.dylib` from `RBUN_BUN_LIB_DIR` or, when
 that is unset, from the checkout's
 `packages/com/github/oven-sh/bun/dist/build/release/` (where a
 [local build](#building-libbun_embeddylib) puts it). If the file is missing,
-the build fails with instructions.
-
-To use a prebuilt dylib instead, download the release that matches the
-crate's pinned Bun commit. The `build-bun-embed` workflow tags each release
-`bun-embed-<first 12 characters of that commit>` and names the assets
-`libbun_embed-<arch>-apple-darwin.dylib`:
+the build fails and prints the commands that download it, which are these:
 
 ```sh
-sha="a7733435cf40429e3b35c36072769df2052b80f1" # rbun 0.2.0 / Bun 1.4.5
+sha="9749a871ac9f4fec0bc51eea60116890314e5e37" # rbun 0.3.0 / Bun 1.5.0
 dir="$HOME/.cache/rbun/bun-embed-${sha:0:12}"
 mkdir -p "$dir"
 curl -fL -o "$dir/libbun_embed.dylib" \
@@ -69,18 +69,19 @@ curl -fL -o "$dir/libbun_embed.dylib" \
 export RBUN_BUN_LIB_DIR="$dir"
 ```
 
-The asset has to be saved as `libbun_embed.dylib`, the file name the build
-script looks for.
+On an Intel Mac it is `libbun_embed-x86_64-apple-darwin.dylib`. The crate and the
+library have to match: `Runtime::new` returns an error that says so if the library
+was made for another version of rbun.
 
 You can also install the prebuilt library through the
 [`@keychord/rbun`](https://www.npmjs.com/package/@keychord/rbun) npm package:
 
 ```sh
-npm install @keychord/rbun@0.2.0
+npm install @keychord/rbun@0.3.0
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 ```
 
-The package bundles the same Bun 1.4.5 dylib and its checksum. It supports
+The package bundles the same dylib and its checksum. It supports
 Apple Silicon on macOS 13 or newer and requires no installation scripts.
 
 ### Link it
@@ -146,7 +147,7 @@ The generated `bun.gen.patch` there is the reviewable source-to-dist diff.
 
 ```sh
 # macOS prerequisites
-brew install llvm@23 automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool ninja pkg-config ruby
+brew install llvm@23 automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool pkg-config ruby xz
 brew install nasm                                    # Intel Macs only
 curl -fsSL https://bun.com/install | bash          # a release bun drives bun's build
 # plus rustup (https://rustup.rs); the build installs Bun's pinned nightly with it
@@ -154,7 +155,7 @@ git submodule update --init --recursive
 
 bun install
 
-bun run _build-bun                                           # ~20 min cold; installs the pinned nightly via rustup
+bun run _build-bun                                           # half an hour or more the first time
 
 cargo test                                           # Rust API + Bun differential compatibility suites
 ```
@@ -163,20 +164,22 @@ cargo test                                           # Rust API + Bun differenti
 `_run-upstream-bun-tests` into `node_modules/.bin`; `bun run <bin>` runs them.
 `_build-bun` runs `_vendor generate` before building, so a normal
 build always consumes the pinned submodule plus the declared patches. It
-writes both `libbun_embed.dylib` and the matching `bun` executable to
-`packages/com/github/oven-sh/bun/dist/build/release/`.
+writes `libbun_embed.dylib` to
+`packages/com/github/oven-sh/bun/dist/build/release/`. A build that was stopped
+goes on where it was. The last step, link-time optimization, takes minutes on
+its own and needs several GB of memory. Local symbols are left out; to profile or
+debug Bun itself, build with `--symbols`.
 
 ### Running the tests
 
 `cargo test` runs the Rust API tests in `crates/rbun/tests/`, the doc tests,
 and the [differential suite](#bun-differential-compatibility-suite). Two of
-those tests, `bun_runtime_compatibility` and
-`one_shot_runtime_host_matches_bun_process_identity_and_lifecycle`, compare
-against the reference `bun` executable from a local `_build-bun` build. With
-only a prebuilt dylib, skip them:
+those tests compare with the Bun executable that the submodule is pinned to. They
+use the `bun` on `PATH` if that is the same release, or else the one that
+`RBUN_REFERENCE_BUN` names:
 
 ```sh
-cargo test -- --skip bun_runtime_compatibility --skip one_shot_runtime_host
+RBUN_REFERENCE_BUN=/path/to/bun-1.5.0/bun cargo test
 ```
 
 ### Upgrading Bun
@@ -185,6 +188,10 @@ cargo test -- --skip bun_runtime_compatibility --skip one_shot_runtime_host
 bun run _vendor update <sha|tag|branch>
 bun run _build-bun && cargo test
 ```
+
+`cargo test` also checks that this README, the npm package and `build.rs` name the
+new version. When a function of the C ABI changes, increase `ABI_VERSION` in
+`embed.rs` and in `crates/rbun/src/ffi.rs`, so that an older library is refused.
 
 If an upstream change moved one of the patch anchors the codemod fails loudly
 (`JSSG patch anchor drifted`); fix
@@ -210,11 +217,9 @@ Exactly five tests in the covered source modules are intentionally absent:
 | `value/string.rs::test::from_javascript_c` | It converts JS directly into rquickjs's engine-owned `CString`, which wraps `JS_ToCStringLen` / `JS_FreeCString`. JavaScriptCore exposes strings differently; use `rbun::String::to_string()` for JS-to-Rust conversion. |
 | `value/string.rs::test::to_javascript_c` | It converts through that same rquickjs `CString` handle. rbun instead supports Rust `&CStr` / `std::ffi::CString` as `IntoJs` inputs. |
 
-These are omitted tests, not hidden failures. Four other upstream-derived
-tests remain in the suite with `#[ignore]` so their engine-level differences
-stay visible: class-cycle tracing, restoring a `Persistent` into an unrelated
-runtime, nested synchronous module evaluation, and the QuickJS host promise
-rejection tracker.
+These are omitted tests, not hidden failures. One other upstream-derived test
+remains in the suite with `#[ignore]`: restoring a `Persistent` into an unrelated
+runtime, which cannot exist here.
 
 ## Differences and intentionally unsupported features
 
@@ -228,53 +233,54 @@ it is not a drop-in replacement for every rquickjs or Bun executable feature.
   and every `Context` refers to the same global object, so state (globals,
   declared modules, user data) is shared. Run JS on a dedicated thread with a
   large stack (16 MB works well) and send work to it, as `crates/rbun/tests/common` does.
+  JavaScriptCore sizes its stack by that of the thread, and has no limits on
+  memory to set.
 - **`Persistent::restore` never fails with `UnrelatedRuntime`** (there is no
   unrelated runtime).
-- **GC:** every Rust-held value is protected for its lifetime, so values can
-  live anywhere (boxed futures, thread-locals). `Trace` is a no-op; a cycle
-  through Rust-held `Class` handles is never collected.
+- **GC:** values that Rust holds stay alive, and can live anywhere (boxed futures,
+  thread-locals). A Rust value that JavaScript owns, such as the instance of a
+  class, is dropped once the collector finds that nothing refers to it. If such a
+  value holds JavaScript values, `#[derive(Trace)]` tells the collector, so that
+  cycles through it are collected too. `Trace` is an `unsafe` trait to implement by
+  hand. A class whose instances own large buffers calls `Ctx::report_memory`, so that
+  the collector runs in time.
 - **Modules:** `Module::declare` registers source with Bun's loader (Bun
   transpiles TS/JSX and declared modules may import anything Bun can);
   `declare_def` is evaluated lazily on first import, like rquickjs; when a
-  `Resolver` declines a specifier rbun falls back to Bun's own resolution
-  instead of failing; the module namespace is only available after
-  evaluation; nested synchronous evaluation from inside a host call during
-  module evaluation is not supported.
-- **`import.meta`:** rquickjs' `Module::meta` wraps QuickJS'
-  `JS_GetImportMeta`, which returns any module's live `import.meta` on demand.
-  JavaScriptCore has no public equivalent — a module's materialized
-  `import.meta` lives in the bytecode layer, not on `AbstractModuleRecord` — so
-  rbun offers the same capability push-first:
-  `Runtime::set_import_meta_hook` is handed each module's real `import.meta`
-  once, at creation, before JSC caches it, and properties set there are what
-  that module sees. `Module::meta` still returns the metadata object for
-  modules rbun itself declared.
-- **Async:** `AsyncContext::async_with` drives Bun's loop and host futures
-  (`ctx.spawn`, `Async` host functions, `Promised`) while the block is
-  pending. `AsyncRuntime::drive()` only moves host futures; use `idle()` /
-  `async_with` to run Bun's timers and I/O.
+  `Resolver` or `Loader` returns `Error::Resolving` or `Error::Loading`, Bun
+  resolves the specifier itself, and any other error fails the import. Bun's own
+  modules (`node:*`, `bun:*`) cannot be replaced. The module namespace is only
+  available after evaluation.
+- **`import.meta`:** `Module::meta` returns the `import.meta` of a module that was
+  declared from Rust. What is set on it before the module is evaluated is there
+  for the module to see. For every other module,
+  `Runtime::set_import_meta_hook` gets the `import.meta` as it is created.
+- **Buffers:** `to_vec` copies what is in an `ArrayBuffer` or `TypedArray`. The
+  methods that lend the memory itself, `as_bytes` and `as_slice`, are `unsafe`:
+  script can resize or detach a buffer, and other threads can write to a shared one.
+- **Waiting:** `Promise::finish`, `Runtime::idle` and so on run Bun's event loop,
+  which cannot be done from inside a function that script called.
+  `Promise::finish` returns `Error::WouldBlock` there, and also when nothing is
+  left that could settle the promise.
+- **Async:** `AsyncContext::async_with` drives Bun's loop and the futures from
+  `ctx.spawn`, `Async` host functions and `Promised` while the block is pending.
+  In between, `AsyncRuntime::drive()` does. Both share the thread with tokio; the
+  [`async_rt`](crates/rbun/src/async_rt.rs) documentation tells how.
 - **Errors:** exception messages are JavaScriptCore's / Bun's, not QuickJS'.
-  `Error::Exception` + `Ctx::catch` work like rquickjs.
+  `Error::Exception` + `Ctx::catch` work like rquickjs. A panic in a host function
+  goes through the script that called it, which cannot catch it, to the Rust code
+  that called the script.
+- **Unhandled errors:** Bun prints an error that nothing handles, or gives it to
+  `process.on("uncaughtException")` and `process.on("unhandledRejection")`.
+  `Runtime::set_error_hook` gives it to Rust instead of printing it. Unlike
+  `bun run`, the event loop goes on afterwards.
 - **Eval:** `ctx.eval` is strict by default (like rquickjs); `EvalOptions {
   promise: true }` evaluates the source as an async module.
 - **Intentionally unsupported rquickjs APIs:** `Proxy` / `ProxyHandler` and
   rquickjs's engine-owned `CString`; these account for the five omitted tests
   above. JavaScript's native `Proxy` and Rust standard-library C-string inputs
-  remain available.
-- **Compatibility no-ops:** `Context::base`, `Context::custom`, and
-  `ContextBuilder` all return Bun's full global realm; intrinsic selections
-  are ignored. `Runtime::set_memory_limit`, `set_gc_threshold`, and
-  `set_max_stack_size` are accepted but ignored because JavaScriptCore owns
-  heap/GC policy and sizes its stack from the host thread. Spawn the JS thread
-  with the stack size you need.
-- **Other accepted-but-ignored options:** `EvalOptions::global` and
-  `backtrace_barrier`, `json_parse_ext`'s extension flag,
-  `json_stringify_replacer`'s replacer, `json_stringify_replacer_space`'s
-  replacer/space, and private-key filtering. Use JavaScript's `JSON` methods
-  directly when replacer, reviver, or spacing behavior is required.
-- **Promise rejection tracking:** `set_host_promise_rejection_tracker` stores
-  the callback but rbun never invokes it; Bun reports unhandled rejections
-  itself, so use `process.on("unhandledRejection")`.
+  remain available. What has no meaning for Bun is not there either: a choice of
+  intrinsics, limits on memory and stack, and the GC threshold.
 
 ### Compared with the Bun executable
 
@@ -289,9 +295,11 @@ it is not a drop-in replacement for every rquickjs or Bun executable feature.
   to its creating thread. Unlike the Bun executable's automatic
   run-to-completion loop, the Rust host drives work with `async_with!`,
   `AsyncRuntime::idle`, `Runtime::idle`, or explicit ticks. A one-shot host can
-  instead use `Runtime::configure_entrypoint`, `Runtime::run_eval_source`, and
-  the non-returning `Runtime::finish_process` for Bun-native entrypoint, argv,
-  `beforeExit`/`exit`, teardown, and exit-code behavior.
+  instead name an `entrypoint` and `arguments` in `RuntimeOptions`, and end with
+  `Runtime::finish_process`, which gives it Bun's own entrypoint, argv,
+  `beforeExit`/`exit`, teardown, and exit-code behavior. Rust futures and deferred
+  calls count as part of the program there, and run during
+  `Runtime::run_test_file` too.
 - **Internal child modes.** Call `rbun::run_internal_process_mode()` at the
   start of an embedding executable. On macOS, `Bun.WebView` re-executes that
   executable with a private environment marker; this hook transfers the child
@@ -303,11 +311,11 @@ it is not a drop-in replacement for every rquickjs or Bun executable feature.
 ## Bun differential compatibility suite
 
 `crates/rbun/tests/bun_compat.rs` runs 32 hermetic JS/TS fixtures in fresh
-processes under both the same-commit vendored Bun executable and rbun's
+processes under both the Bun release of the same commit and rbun's
 production embedding path. It compares exit status, stdout/stderr, and
 filesystem side effects. Unlisted differences fail; intentional embedding
 differences are locked to exact snapshots in `compat/expected-deviations.json`.
-The reference executable comes from a local `_build-bun` build.
+See [Running the tests](#running-the-tests) for which executable is the reference.
 
 ```sh
 cargo test --test bun_compat -- --nocapture
@@ -329,8 +337,11 @@ when an upstream test calls `bunExe()`, runtime-only script and `-e` children
 are routed back through that same embedded rbun host.
 
 The upstream harness reads unchanged tests directly from the pinned `src/`
-submodule, runs each file once with the matching Bun built in `dist/` and once
-with embedded rbun, and requires both success plus identical summary counters:
+submodule, runs each file once with the matching Bun release and once
+with embedded rbun, and requires both success plus identical summary counters.
+A few tests start `bun test`, `bun --watch` and the like, or need a `bunfig.toml`,
+which only Bun's CLI reads. `needsBunCli` in the suite configuration names them; exactly those have to
+fail, and the rest of their file has to pass:
 
 ```sh
 bun run _run-upstream-bun-tests sync
@@ -346,9 +357,9 @@ bun run _run-upstream-bun-tests run portable-runtime [substring]
 bun run _run-upstream-bun-tests run runtime-subprocess [substring]
 ```
 
-At pinned Bun 1.4.5 revision `a7733435c`, classification finds 1,091 Bun/Node/Web test
-files: 444 in-process, 534 runtime-subprocess, 59 mixed runtime/CLI, and 54
-CLI-only. Thus 647 files call `bunExe()`/`bunRun()`; the 534 runtime-only files
+At pinned Bun 1.5.0 revision `9749a871a`, classification finds 1,324 Bun/Node/Web test
+files: 526 in-process, 649 runtime-subprocess, 86 mixed runtime/CLI, and 63
+CLI-only. Thus 798 files call `bunExe()`/`bunRun()`; the 649 runtime-only files
 are the broad subprocess target, while mixed and CLI files are excluded
 because they invoke Bun's package-manager, bundler, or test CLI subcommands.
 
@@ -362,57 +373,31 @@ compatible. Named suites and classification policy live in
 ## Benchmarks
 
 `cargo bench` runs `crates/rbun/benches/compare.rs`, a criterion suite that drives
-rquickjs 0.11 and rbun through the same workloads (each engine on its own
-thread; rbun's one-time VM boot is printed once and excluded). Numbers below
-are from an Apple Silicon Mac, `--profile=release` Bun, 30 samples × 3 s,
-measured in August 2026 against an earlier Bun revision than the current pin;
-the last column is rbun's time relative to rquickjs (lower is better).
-
-| Benchmark | What it measures | rquickjs | rbun | rbun / rquickjs |
-| --- | --- | ---: | ---: | ---: |
-| `runtime_create` | `Runtime::new` + `Context::full` | 128 µs | — (one-time ≈3 ms boot, then a no-op) | n/a |
-| `eval_expression` | `ctx.eval::<i32>("1 + 1")` | 1.86 µs | 1.02 µs | 0.55× |
-| `call_js_function/1000` | 1000 × `Function::call((i,))` from Rust | 59 µs | 118 µs | 2.0× |
-| `call_host_function` | JS loop calling a `Func` 1000 times | 73 µs | 98 µs | 1.3× |
-| `object_properties` | 1000 × (`set` ×2 + `get` ×2) on one object | 138 µs | 735 µs | 5.3× |
-| `json_roundtrip` | `json_parse` + `json_stringify` of a small doc | 14.9 µs | 3.6 µs | 0.24× |
-| `script_fib_22` | recursive `fib(22)` | 1.58 ms | 0.35 ms | 0.22× |
-| `script_sort_20k` | `Array.prototype.sort` of 20 000 numbers | 10.5 ms | 4.9 ms | 0.46× |
-| `script_strings` | 2000 concatenations + split/map/join | 725 µs | 330 µs | 0.45× |
-| `script_objects` | 5000 object literals + filter/map/reduce | 4.02 ms | 0.69 ms | 0.17× |
-| `module_evaluate` | declare + evaluate a tiny ES module | 8.5 µs | 27 µs | 3.2× |
-| `promise_roundtrip/200` | 200 × resolve a JS promise from Rust and await it | 162 µs | 73 µs | 0.45× |
-
-Reading the table:
-
-- Anything that runs *inside* JS (scripts, JSON, promises) is 2–6× faster on
-  rbun thanks to JavaScriptCore's JIT.
-- Crossing the Rust ↔ JS boundary is slower on rbun. Values are NaN-boxed so
-  numbers/booleans/`undefined` never touch the FFI, `this`/callee are only
-  GC-rooted on demand and short property keys are interned, but each call
-  still goes through the JavaScriptCore C API (`JSObjectCallAsFunction`,
-  `JSObjectGetPropertyForKey`) and `Object::set` goes through a strict-mode
-  JS helper so read-only assignments throw like they do in rquickjs. Property
-  access is the biggest remaining gap.
-- `module_evaluate` pays for the Bun module-loader round trip (`Bun.plugin`
-  `onResolve`/`onLoad`) instead of QuickJS's in-process module table.
+rquickjs 0.11 and rbun through the same workloads, each engine on its own
+thread. Booting rbun's VM happens once per thread; that time is printed once
+and is not part of the other results. The `benchmark` workflow runs it on GitHub,
+and can compare with an earlier version of rbun:
+`gh workflow run benchmark.yaml -f baseline=<commit>`.
 
 ## Layout
 
 - `crates/rbun/` — library, integration tests, examples, and host binaries
   (`rbun-test-host`, `rbun-compat-host`).
-- `crates/rbun-macros/` — `#[rbun::class]`, `#[rbun::methods]`.
+- `crates/rbun-macros/` — `#[rbun::class]`, `#[rbun::methods]`, and the derive
+  macros for `Trace` and `JsLifetime`.
 - `compat/` — hermetic fixtures, the exact expected-deviation manifest, and
   pinned upstream-suite selection/classification policy.
 - `packages/com/github/oven-sh/bun/src/` — pristine Bun pinned as a Git submodule;
   upstream tests and the source revision come directly from this tree.
 - `packages/com/github/oven-sh/bun/dist/` — ignored generated build input and local Bun
   artifacts. `_vendor` recreates it from `src/`, then adds the embedding C
-  ABI/linker files and applies the codemod's source patches (three files).
+  ABI/linker files and applies the codemod's source patches (four files).
 - `packages/dev/improve/rbun/configs/patching/` — canonical JSSG codemod, added files,
   fixtures, dependencies, and generated `bun.gen.patch` review diff.
 - `packages/dev/improve/rbun/configs/bun/` — `_build-bun` and upstream test harness bins.
 - `npm/rbun/` — npm distribution of the verified prebuilt dylib, including
   library-path exports, Bun version metadata, checksums, and license notices.
+- `.github/workflows/benchmark.yaml` — runs the benchmarks, on request.
 - `.github/workflows/build-bun-embed.yaml` — builds `libbun_embed.dylib` on
-  macOS runners and publishes it to the `bun-embed-<sha>` release.
+  macOS runners when Bun or the patches change, publishes it to the
+  `bun-embed-<sha>` release, and runs all tests.

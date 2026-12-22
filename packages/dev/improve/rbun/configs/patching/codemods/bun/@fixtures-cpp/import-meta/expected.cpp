@@ -3,7 +3,7 @@
 namespace Zig {
 
 // [rbun patch] import.meta embedder callback. Set by the host through
-// `bun_embed_vm_set_import_meta_callback` (src/runtime/embed.rs); null when no
+// `bun_embed_set_import_meta_callback` (src/runtime/embed.rs); null when no
 // host installed one, which is the case for the normal bun executable.
 extern "C" void (*bun_embed_import_meta_callback)(void* globalObject, JSC::EncodedJSValue key, JSC::EncodedJSValue meta) = nullptr;
 

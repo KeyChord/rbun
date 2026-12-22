@@ -1,11 +1,11 @@
 # rbun
 
 Embed Bun's JavaScript runtime in Rust, with a public API modeled on rquickjs.
-The pinned engine is **Bun 1.4.5** (`a7733435cf40429e3b35c36072769df2052b80f1`).
+The pinned engine is **Bun 1.5.0** (`9749a871ac9f4fec0bc51eea60116890314e5e37`).
 
 ```toml
 [dependencies]
-rbun = "0.2.0"
+rbun = "0.3.0"
 ```
 
 rbun requires `libbun_embed.dylib` at build time and runtime. Prebuilt libraries
@@ -16,7 +16,7 @@ Download the prebuilt library and its checksum:
 ```sh
 mkdir -p .rbun
 cd .rbun
-base=https://github.com/KeyChord/rbun/releases/download/bun-embed-a7733435cf40
+base=https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f
 curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib"
 curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib.sha256"
 shasum -a 256 -c libbun_embed-aarch64-apple-darwin.dylib.sha256

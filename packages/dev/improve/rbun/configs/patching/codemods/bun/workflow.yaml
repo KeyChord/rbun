@@ -15,7 +15,7 @@ version: "1"
 #   bun run test
 nodes:
   - id: patch-runtime
-    name: "Mount bun_embed and forward bare specifiers to plugins"
+    name: "Mount the bun_embed C ABI module"
     type: automatic
     steps:
       - name: "Run JSSG codemod"
@@ -24,4 +24,15 @@ nodes:
           language: "rust"
           include:
             - "packages/com/github/oven-sh/bun/dist/src/runtime/lib.rs"
-            - "packages/com/github/oven-sh/bun/dist/src/bundler/transpiler.rs"
+            - "packages/com/github/oven-sh/bun/dist/src/runtime/cli/test_command.rs"
+  - id: patch-bindings
+    name: "Hand every new import.meta to the embedder, and keep operator new private"
+    type: automatic
+    steps:
+      - name: "Run JSSG codemod"
+        js-ast-grep:
+          js_file: "codemod.ts"
+          language: "cpp"
+          include:
+            - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/ZigGlobalObject.cpp"
+            - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/MimallocOverrideDarwin.cpp"

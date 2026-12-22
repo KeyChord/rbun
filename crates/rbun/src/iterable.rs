@@ -1,16 +1,15 @@
-//! Rust iterators as JavaScript iterables and vice versa, mirroring
-//! `rquickjs::{Iterable, JsIterator}`.
+//! Rust iterators for script ([`Iterable`]) and iterators of script for Rust
+//! ([`JsIterator`]).
 
-use core::cell::RefCell;
-use std::rc::Rc;
+use core::marker::PhantomData;
 
+use crate::convert::Coerced;
+use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::function::Function;
-use crate::runtime::Ctx;
+use crate::function::{Function, MutFn, This};
 use crate::value::{FromJs, IntoJs, Object, Value};
 
-/// Wrap a Rust iterator so JavaScript can consume it (`[...it]`, `for-of`).
-/// Single-use: once exhausted it stays exhausted.
+/// A Rust iterator that script can go through once, with `for…of` or `[...it]`.
 pub struct Iterable<I>(I);
 
 impl<I: IntoIterator> From<I> for Iterable<I> {
@@ -25,55 +24,67 @@ where
     I::Item: IntoJs<'js>,
 {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let iter = Rc::new(RefCell::new(Some(self.0.into_iter())));
-        let next = Function::new(*ctx, move |cx: Ctx<'js>| -> Result<Value<'js>> {
-            let result = Object::new(cx)?;
-            let mut iter = iter.borrow_mut();
-            match iter.as_mut().and_then(|i| i.next()) {
-                Some(item) => {
-                    result.set("value", item)?;
-                    result.set("done", false)?;
-                }
-                None => {
-                    *iter = None;
-                    result.set("value", Value::new_undefined(cx))?;
-                    result.set("done", true)?;
-                }
+        let mut iter = Some(self.0.into_iter());
+        let next = MutFn::new(move |ctx: Ctx<'js>| -> Result<Object<'js>> {
+            let result = Object::new(ctx)?;
+            let item = iter.as_mut().and_then(Iterator::next);
+            result.set("done", item.is_none())?;
+            match item {
+                Some(item) => result.set("value", item)?,
+                // It may own a lot, and must not start over.
+                None => iter = None,
             }
-            Ok(result.into_value())
-        })?
-        .with_name("next")?;
-        let make = ctx.function("makeIterable")?;
-        make.call((next,))
+            Ok(result)
+        });
+        ctx.helper("makeIterable").call((Function::new_named(*ctx, "next", next)?,))
     }
 }
 
-/// A JavaScript iterator (or iterable) consumed from Rust.
+/// An iterator of script, or what `value[Symbol.iterator]()` returns, with its
+/// items converted to `T`. It ends after the first error.
 pub struct JsIterator<'js, T = Value<'js>> {
     iterator: Object<'js>,
     next: Function<'js>,
     done: bool,
-    _marker: core::marker::PhantomData<T>,
+    item: PhantomData<T>,
 }
 
 impl<'js, T> JsIterator<'js, T> {
-    /// Iterate with a different item conversion.
+    /// Convert the items to another type.
     pub fn typed<U: FromJs<'js>>(self) -> JsIterator<'js, U> {
-        JsIterator { iterator: self.iterator, next: self.next, done: self.done, _marker: core::marker::PhantomData }
+        JsIterator { iterator: self.iterator, next: self.next, done: self.done, item: PhantomData }
     }
 
     pub fn as_object(&self) -> &Object<'js> {
         &self.iterator
     }
+
+    /// Tell the iterator that nothing more is needed from it, as `break` in a
+    /// `for…of` loop does: a generator runs its `finally` blocks. Dropping the
+    /// iterator does not, because that must not run script.
+    pub fn close(self) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        match self.iterator.get::<_, Option<Function<'js>>>("return")? {
+            Some(function) => function.call((This(&self.iterator),)),
+            None => Ok(()),
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<Value<'js>>> {
+        let result: Value<'js> = self.next.call((This(&self.iterator),))?;
+        let result = result.try_into_object().map_err(|value| Error::new_from_js(value.type_name(), "iterator result"))?;
+        let Coerced(done) = result.get("done")?;
+        if done { Ok(None) } else { result.get("value").map(Some) }
+    }
 }
 
 impl<'js, T: FromJs<'js>> FromJs<'js> for JsIterator<'js, T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let get_iterator = ctx.function("getIterator")?;
-        let iterator: Value<'js> = get_iterator.call((value,))?;
-        let iterator = iterator.into_object().ok_or_else(|| Error::new_from_js("value", "iterator"))?;
-        let next: Function<'js> = iterator.get("next")?;
-        Ok(JsIterator { iterator, next, done: false, _marker: core::marker::PhantomData })
+        let iterator: Object<'js> = ctx.helper("getIterator").call((value,))?;
+        let next = iterator.get("next")?;
+        Ok(JsIterator { iterator, next, done: false, item: PhantomData })
     }
 }
 
@@ -84,25 +95,8 @@ impl<'js, T: FromJs<'js>> Iterator for JsIterator<'js, T> {
         if self.done {
             return None;
         }
-        let step = (|| -> Result<Option<T>> {
-            let result: Object<'js> = self.next.call((crate::function::This(self.iterator.clone()),))?;
-            let done: bool = result.get::<_, Value<'js>>("done")?.get::<crate::convert::Coerced<bool>>()?.0;
-            if done {
-                return Ok(None);
-            }
-            let value: Value<'js> = result.get("value")?;
-            Ok(Some(T::from_js(self.iterator.ctx(), value)?))
-        })();
-        match step {
-            Ok(Some(item)) => Some(Ok(item)),
-            Ok(None) => {
-                self.done = true;
-                None
-            }
-            Err(error) => {
-                self.done = true;
-                Some(Err(error))
-            }
-        }
+        let item = self.step().and_then(|item| item.map(|item| item.get()).transpose()).transpose();
+        self.done = !matches!(item, Some(Ok(_)));
+        item
     }
 }

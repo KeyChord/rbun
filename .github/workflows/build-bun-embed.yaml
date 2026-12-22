@@ -2,10 +2,12 @@ name: build-bun-embed
 
 # Builds `libbun_embed.dylib` from the pinned, patched Bun tree and publishes it
 # as a release asset so downstream consumers (e.g. KeyChord/Chord) don't have to
-# spend ~20-30 minutes rebuilding Bun on every CI run.
+# spend an hour rebuilding Bun on every CI run. Then tests the crate with it.
 #
-# The release tag is derived from the Bun submodule commit, so a given dylib is
-# immutable and cacheable: `bun-embed-<bun-sha>`.
+# The release tag is derived from the Bun submodule commit: `bun-embed-<bun-sha>`.
+# Next to each dylib is a digest of what it was built from. If the patches change
+# and the commit does not, that no longer matches, and the dylib is replaced. When
+# it matches, the job only tests the crate with the published dylib.
 
 on:
   workflow_dispatch:
@@ -18,7 +20,11 @@ on:
     branches:
       - main
     paths:
-      # Only the inputs that change the dylib.
+      - Cargo.*
+      - crates/**
+      - compat/**
+      - npm/rbun/package.json
+      - README.md
       - packages/com/github/oven-sh/bun/**
       - packages/dev/improve/rbun/configs/patching/**
       - packages/dev/improve/rbun/configs/bun/build/**
@@ -57,25 +63,33 @@ jobs:
           echo "short=${sha:0:12}" >> "$GITHUB_OUTPUT"
           echo "tag=bun-embed-${sha:0:12}" >> "$GITHUB_OUTPUT"
           echo "asset=libbun_embed-${{ matrix.arch }}-apple-darwin.dylib" >> "$GITHUB_OUTPUT"
-          echo "version=$(python3 -c 'import json; print(json.load(open("packages/com/github/oven-sh/bun/src/package.json"))["version"])')" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version packages/com/github/oven-sh/bun/src/package.json)" >> "$GITHUB_OUTPUT"
+          # The commit of Bun, every difference from it, and how it is built.
+          inputs="$(git rev-parse \
+            HEAD:packages/com/github/oven-sh/bun/src \
+            HEAD:packages/dev/improve/rbun/configs/patching/bun.gen.patch \
+            HEAD:packages/dev/improve/rbun/configs/bun/build/build-bun.ts | shasum -a 256 | cut -d' ' -f1)"
+          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
 
-      - name: Check whether this asset already exists
+      - name: Get the published library, if it was built from the same inputs
         id: existing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.bun.outputs.tag }}
+          ASSET: ${{ steps.bun.outputs.asset }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.force }}" = "true" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          assets="$(gh release view "${{ steps.bun.outputs.tag }}" \
-            --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          if grep -Fxq "${{ steps.bun.outputs.asset }}" <<< "$assets" \
-            && grep -Fxq "${{ steps.bun.outputs.asset }}.sha256" <<< "$assets"; then
-            echo "asset already published; nothing to do"
+          published="$RUNNER_TEMP/published"
+          mkdir -p "$published"
+          if [ "${{ inputs.force }}" != "true" ] \
+            && gh release download "$TAG" --dir "$published" --pattern "$ASSET.inputs" \
+            && [ "$(cat "$published/$ASSET.inputs")" = "${{ steps.bun.outputs.inputs }}" ]; then
+            gh release download "$TAG" --dir "$published" --pattern "$ASSET" --pattern "$ASSET.sha256"
+            (cd "$published" && shasum -a 256 -c "$ASSET.sha256" && mv "$ASSET" libbun_embed.dylib)
+            echo "RBUN_BUN_LIB_DIR=$published" >> "$GITHUB_ENV"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
+            echo "not published yet, or built from other inputs"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -86,7 +100,7 @@ jobs:
           set -euo pipefail
           brew update
           brew install llvm@23 automake ccache cmake coreutils gnu-sed go icu4c \
-            libiconv libtool nasm ninja pkg-config ruby
+            libiconv libtool nasm pkg-config ruby xz
           echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix ccache)/libexec" >> "$GITHUB_PATH"
 
@@ -103,7 +117,7 @@ jobs:
           create-args: >-
             --override-channels --channel conda-forge --strict-channel-priority
             clang-23=23.1.1 llvm-tools=23.1.1
-            automake ccache cmake coreutils sed go libiconv libtool nasm ninja pkg-config ruby
+            automake ccache cmake coreutils sed go libiconv libtool nasm pkg-config ruby xz
           init-shell: none
           generate-run-shell: false
           cache-environment: true
@@ -123,14 +137,13 @@ jobs:
           "$TOOLCHAIN/bin/clang" --version
           "$TOOLCHAIN/bin/llvm-nm" --version
 
+      # It drives the build, and it is what the tests compare the embedded Bun with.
       - name: Install bun
-        if: steps.existing.outputs.skip != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ steps.bun.outputs.version }}
 
       - name: Install rustup
-        if: steps.existing.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: ccache
@@ -141,17 +154,25 @@ jobs:
           max-size: 4G
 
       - name: Install workspace dependencies
-        if: steps.existing.outputs.skip != 'true'
         run: bun install --frozen-lockfile
+
+      - name: Test the patches
+        run: bun run _vendor test
 
       - name: Build libbun_embed
         if: steps.existing.outputs.skip != 'true'
         timeout-minutes: 120
-        run: bun packages/dev/improve/rbun/configs/bun/build/_build-bun.ts --osx-deployment-target=13.0
+        run: |
+          set -euo pipefail
+          bun packages/dev/improve/rbun/configs/bun/build/_build-bun.ts --osx-deployment-target=13.0
+          # The build applies the patches again. The digest is that of the committed diff.
+          git diff --exit-code -- packages/dev/improve/rbun/configs/patching/bun.gen.patch \
+            || { echo "::error::bun.gen.patch is out of date: run \`bun run _vendor generate\`"; exit 1; }
 
       - name: Test embedding
-        if: steps.existing.outputs.skip != 'true'
-        run: cargo test --workspace
+        run: |
+          set -euo pipefail
+          RBUN_REFERENCE_BUN="$(command -v bun)" cargo test --workspace --no-fail-fast
 
       # Keep the tested output if staging or release publication needs a retry.
       - name: Save tested library
@@ -176,6 +197,7 @@ jobs:
           lipo "out/${{ steps.bun.outputs.asset }}" -verify_arch "${{ matrix.macho_arch }}"
           cd out
           shasum -a 256 "${{ steps.bun.outputs.asset }}" > "${{ steps.bun.outputs.asset }}.sha256"
+          echo "${{ steps.bun.outputs.inputs }}" > "${{ steps.bun.outputs.asset }}.inputs"
 
       - name: Publish release asset
         if: steps.existing.outputs.skip != 'true'
@@ -195,4 +217,7 @@ jobs:
               --prerelease \
               || gh release view "$tag" >/dev/null
           fi
-          gh release upload "$tag" "out/${{ steps.bun.outputs.asset }}" "out/${{ steps.bun.outputs.asset }}.sha256" --clobber
+          # The digest goes last: it is what says that the rest is there.
+          asset="out/${{ steps.bun.outputs.asset }}"
+          gh release upload "$tag" "$asset" "$asset.sha256" --clobber
+          gh release upload "$tag" "$asset.inputs" --clobber

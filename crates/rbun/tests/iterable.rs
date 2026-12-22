@@ -182,3 +182,35 @@ fn js_iter_set() {
         assert_eq!(values, vec![1, 2, 3]);
     });
 }
+
+// ─── rbun's own ───
+
+/// The items can be converted by a script that uses the same iterable. It is an
+/// iterator, so the inner loop takes the rest.
+#[test]
+fn an_iterable_that_uses_itself() {
+    test_with(|ctx| {
+        let nested = Iterable::from(vec![1, 2, 3]);
+        ctx.globals().set("reentrant", nested).unwrap();
+        let pairs: i32 = ctx.eval("let pairs = 0; for (const a of reentrant) for (const b of reentrant) pairs++; pairs").unwrap();
+        assert_eq!(pairs, 2);
+    })
+}
+
+/// A generator can clean up, and its errors get through.
+#[test]
+fn generators_are_closed() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.generator_closed = false; globalThis.cleanup = function* () { try { yield 1; yield 2; yield 3 } finally { generator_closed = true } }").unwrap();
+        let mut items: JsIterator<i32> = ctx.eval("cleanup()").unwrap();
+        assert_eq!(items.next().unwrap().unwrap(), 1);
+        items.close().unwrap();
+        assert!(ctx.eval::<bool, _>("generator_closed").unwrap());
+        ctx.eval::<JsIterator, _>("[1][Symbol.iterator]()").unwrap().close().unwrap();
+
+        let mut fails: JsIterator<i32> = ctx.eval("(function* () { yield 1; throw new Error('in the generator') })()").unwrap();
+        assert_eq!(fails.next().unwrap().unwrap(), 1);
+        assert!(rbun::format_error(&ctx, fails.next().unwrap().unwrap_err()).contains("in the generator"));
+        assert!(fails.next().is_none());
+    })
+}

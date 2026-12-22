@@ -9,11 +9,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use rbun::{Context, Module, Object, Runtime, RuntimeOptions};
+use rbun::{Module, Object, Runtime, RuntimeOptions};
 
 const JS_STACK_SIZE: usize = 16 * 1024 * 1024;
 
-enum Invocation {
+struct Invocation {
+    smol: bool,
+    action: Action,
+}
+
+enum Action {
     Test(PathBuf),
     Eval(String, Vec<OsString>),
     Run(PathBuf, Vec<OsString>),
@@ -57,11 +62,17 @@ fn main() {
 }
 
 fn parse_invocation() -> Result<Invocation, String> {
-    let mut args = std::env::args_os();
-    let _program = args.next();
-    let first = args.next().ok_or_else(|| {
-        "usage: rbun-test-host --rbun-test-file <file> | -e <code> | <script>".to_string()
-    })?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    let smol = args.next_if(|arg| arg == "--smol").is_some();
+    Ok(Invocation { smol, action: parse_action(args)? })
+}
+
+fn parse_action(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
+    let usage = "usage: rbun-test-host [--smol] (--rbun-test-file <file> | -e <code> | [run] <script>)";
+    let mut first = args.next().ok_or(usage)?;
+    if first == "run" {
+        first = args.next().ok_or(usage)?;
+    }
     if first == "--rbun-test-file" {
         let file = args
             .next()
@@ -69,7 +80,7 @@ fn parse_invocation() -> Result<Invocation, String> {
         if args.next().is_some() {
             return Err("--rbun-test-file accepts exactly one path".into());
         }
-        return Ok(Invocation::Test(canonical_file(file)?));
+        return Ok(Action::Test(canonical_file(file)?));
     }
     if first == "-e" || first == "--eval" {
         let code = args
@@ -77,24 +88,13 @@ fn parse_invocation() -> Result<Invocation, String> {
             .ok_or_else(|| "-e/--eval requires JavaScript source".to_string())?
             .to_string_lossy()
             .into_owned();
-        return Ok(Invocation::Eval(code, args.collect()));
+        return Ok(Action::Eval(code, args.collect()));
     }
-    if first == "test"
-        || first == "install"
-        || first == "i"
-        || first == "add"
-        || first == "update"
-        || first == "pm"
-        || first == "build"
-        || first == "x"
-        || first == "create"
-    {
-        return Err(format!(
-            "Bun CLI subcommand {:?} is outside the embedded runtime host",
-            first
-        ));
+    let subcommands = ["test", "install", "i", "add", "update", "pm", "build", "x", "create"];
+    if subcommands.iter().any(|subcommand| first == *subcommand) || first.as_encoded_bytes().starts_with(b"-") {
+        return Err(format!("{first:?} is for Bun's own CLI, which rbun does not embed"));
     }
-    Ok(Invocation::Run(canonical_file(first)?, args.collect()))
+    Ok(Action::Run(canonical_file(first)?, args.collect()))
 }
 
 fn canonical_file(path: impl AsRef<Path>) -> Result<PathBuf, String> {
@@ -109,20 +109,11 @@ fn canonical_cwd() -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve current directory: {error}"))
 }
 
-fn options(cwd: PathBuf) -> RuntimeOptions {
-    RuntimeOptions {
-        cwd,
-        argv: None,
-        install_crash_handler: false,
-    }
-}
-
 fn run(invocation: Invocation, cwd: PathBuf) -> Result<i32, String> {
-    match invocation {
-        Invocation::Test(file) => {
-            let runtime =
-                Runtime::new_test_with(options(cwd)).map_err(|error| error.to_string())?;
-            let _context = Context::full(&runtime).map_err(|error| error.to_string())?;
+    let options = RuntimeOptions { cwd, smol: invocation.smol, ..RuntimeOptions::default() };
+    match invocation.action {
+        Action::Test(file) => {
+            let runtime = Runtime::new_test_with(options).map_err(|error| error.to_string())?;
             let result = runtime
                 .run_test_file(file)
                 .map_err(|error| error.to_string())?;
@@ -142,54 +133,44 @@ fn run(invocation: Invocation, cwd: PathBuf) -> Result<i32, String> {
             }
             Ok(i32::from(!result.passed()))
         }
-        Invocation::Eval(code, arguments) => {
-            let entrypoint = cwd.join("[eval]");
-            run_eval(cwd, &entrypoint, arguments, code)
+        Action::Eval(code, arguments) => {
+            let mut exec_arguments: Vec<OsString> = Vec::new();
+            if options.smol {
+                exec_arguments.push("--smol".into());
+            }
+            exec_arguments.extend(["-e".into(), code.clone().into()]);
+            let runtime = program(RuntimeOptions {
+                entrypoint: Some(options.cwd.join("[eval]")),
+                arguments,
+                exec_arguments,
+                ..options
+            })?;
+            runtime
+                .run_eval_source(code)
+                .map_err(|error| error.to_string())?;
+            runtime.finish_process()
         }
-        Invocation::Run(file, arguments) => {
+        Action::Run(file, arguments) => {
             let specifier = file.to_string_lossy().into_owned();
-            run_normal(cwd, &file, arguments, |ctx| {
-                let _: Object = Module::import(ctx, &specifier)?.finish()?;
-                Ok(())
-            })
+            let exec_arguments = if options.smol { vec!["--smol".into()] } else { Vec::new() };
+            let runtime = program(RuntimeOptions {
+                entrypoint: Some(file),
+                arguments,
+                exec_arguments,
+                ..options
+            })?;
+            runtime.with(|ctx| {
+                let main = Module::import(&ctx, &specifier).and_then(|promise| promise.finish::<Object>());
+                if let Err(error) = main {
+                    // As Bun prints it: with the source around it.
+                    ctx.report_error(error);
+                }
+            });
+            runtime.finish_process()
         }
     }
 }
 
-fn run_eval(
-    cwd: PathBuf,
-    entrypoint: &Path,
-    arguments: Vec<OsString>,
-    code: String,
-) -> Result<i32, String> {
-    let runtime = Runtime::new_with(options(cwd)).map_err(|error| error.to_string())?;
-    runtime
-        .configure_entrypoint(entrypoint, arguments)
-        .map_err(|error| error.to_string())?;
-    let _context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    runtime
-        .run_eval_source(code)
-        .map_err(|error| error.to_string())?;
-    runtime.finish_process()
-}
-
-fn run_normal(
-    cwd: PathBuf,
-    entrypoint: &Path,
-    arguments: Vec<OsString>,
-    action: impl for<'js> FnOnce(&rbun::Ctx<'js>) -> rbun::Result<()>,
-) -> Result<i32, String> {
-    let runtime = Runtime::new_with(options(cwd)).map_err(|error| error.to_string())?;
-    runtime
-        .configure_entrypoint(entrypoint, arguments)
-        .map_err(|error| error.to_string())?;
-    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    context.with(|ctx| {
-        let result = (|| -> rbun::Result<()> {
-            action(&ctx)?;
-            Ok(())
-        })();
-        result.map_err(|error| rbun::format_error(&ctx, error))
-    })?;
-    runtime.finish_process()
+fn program(options: RuntimeOptions) -> Result<Runtime, String> {
+    Runtime::new_with(options).map_err(|error| error.to_string())
 }

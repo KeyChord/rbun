@@ -25,6 +25,7 @@
       "description": "The complete pinned Bun.Image suite, unchanged.",
       "files": [
         "js/bun/image/image-adversarial.test.ts",
+        "js/bun/image/image-allocator.test.ts",
         "js/bun/image/image-kernels.test.ts",
         "js/bun/image/image-vs-sharp.test.ts",
         "js/bun/image/image.test.ts"
@@ -74,6 +75,14 @@
       "description": "Files that invoke bunExe(), but do not visibly invoke a package-manager, bundler, or test CLI subcommand.",
       "classification": "runtime-subprocess"
     }
+  },
+  "needsBunCli": {
+    "js/bun/http/bun-serve-args.test.ts": ["Bun.serve development options > the mode of a server under bun [\"*"],
+    "js/bun/import-attributes/import-attributes.test.ts": [
+      "run > type: \"json\" leaves a re-exported data file to its own loader",
+      "test --isolate > *",
+      "suffixes of an import path > bun test: vi.mock() and vi.stubGlobal() reach a ?worker import"
+    ]
   },
   "exclusions": {
     "cli": "The file visibly invokes Bun package-manager, bundler, or other CLI subcommands; those commands are outside rbun's runtime-only compatibility target.",

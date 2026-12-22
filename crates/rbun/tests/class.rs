@@ -7,15 +7,13 @@ use common::{js_thread, test_with};
 use rbun::class::{JsClass, Readable, Trace, Tracer, Writable};
 use rbun::function::This;
 use rbun::value::Constructor;
-use rbun::{CatchResultExt, Class, Context, FromJs, Function, IntoJs, JsLifetime, Object, Runtime};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rbun::{CatchResultExt, Class, Context, FromJs, Function, IntoJs, JsLifetime, Object, Promise, Runtime, TypedArray};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Cycles through Rust-held `Class` handles are GC roots in rbun (values are
-/// protected, `Trace` is a no-op), so a self-referencing instance is never
-/// collected. Kept to document the difference.
+/// An instance that refers to itself through Rust is collected, because `Trace`
+/// tells the collector who holds the reference.
 #[test]
-#[ignore = "rbun protects every Rust-held value: cycles through Class handles are not collected"]
 fn trace() {
     pub struct Container<'js> {
         inner: Vec<Class<'js, Container<'js>>>,
@@ -28,7 +26,7 @@ fn trace() {
         }
     }
 
-    impl<'js> Trace<'js> for Container<'js> {
+    unsafe impl<'js> Trace<'js> for Container<'js> {
         fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
             self.inner.iter().for_each(|x| x.trace(tracer))
         }
@@ -43,7 +41,7 @@ fn trace() {
         type Mutable = Writable;
 
         fn prototype(ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<rbun::Object<'js>>> {
-            Ok(Some(Object::new(ctx.clone())?))
+            Ok(Some(Object::new(*ctx)?))
         }
 
         fn constructor(_ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<Constructor<'js>>> {
@@ -58,7 +56,7 @@ fn trace() {
         let drop_test = Arc::new(AtomicBool::new(false));
 
         ctx.with(|ctx| {
-            let cls = Class::instance(ctx.clone(), Container { inner: Vec::new(), test: drop_test.clone() }).unwrap();
+            let cls = Class::instance(ctx, Container { inner: Vec::new(), test: drop_test.clone() }).unwrap();
             assert!(cls.instance_of::<Container>());
             let cls_clone = cls.clone();
             cls.borrow_mut().inner.push(cls_clone);
@@ -78,7 +76,7 @@ fn finalize() {
             self.0.store(true, Ordering::SeqCst);
         }
     }
-    impl<'js> Trace<'js> for Droppable {
+    unsafe impl<'js> Trace<'js> for Droppable {
         fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
     }
     unsafe impl<'js> JsLifetime<'js> for Droppable {
@@ -94,7 +92,7 @@ fn finalize() {
         let ctx = Context::full(&rt).unwrap();
         let dropped = Arc::new(AtomicBool::new(false));
         ctx.with(|ctx| {
-            let cls = Class::instance(ctx.clone(), Droppable(dropped.clone())).unwrap();
+            let cls = Class::instance(ctx, Droppable(dropped.clone())).unwrap();
             assert!(cls.instance_of::<Droppable>());
             drop(cls);
         });
@@ -125,7 +123,7 @@ impl Vec3 {
     }
 }
 
-impl<'js> Trace<'js> for Vec3 {
+unsafe impl<'js> Trace<'js> for Vec3 {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
 }
 
@@ -137,7 +135,7 @@ impl<'js> FromJs<'js> for Vec3 {
 
 impl<'js> IntoJs<'js> for Vec3 {
     fn into_js(self, ctx: &rbun::Ctx<'js>) -> rbun::Result<rbun::Value<'js>> {
-        Class::instance(ctx.clone(), self).into_js(ctx)
+        Class::instance(*ctx, self).into_js(ctx)
     }
 }
 
@@ -150,14 +148,14 @@ impl<'js> JsClass<'js> for Vec3 {
     type Mutable = Writable;
 
     fn prototype(ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<rbun::Object<'js>>> {
-        let proto = Object::new(ctx.clone())?;
-        let func = Function::new(ctx.clone(), |this: This<Vec3>, other: Vec3| this.add(other))?.with_name("add")?;
+        let proto = Object::new(*ctx)?;
+        let func = Function::new(*ctx, |this: This<Vec3>, other: Vec3| this.add(other))?.with_name("add")?;
         proto.set("add", func)?;
         Ok(Some(proto))
     }
 
     fn constructor(ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<Constructor<'js>>> {
-        let constr = Constructor::new_class::<Vec3, _, _>(ctx.clone(), |x: f32, y: f32, z: f32| Vec3::new(x, y, z))?;
+        let constr = Constructor::new_class::<Vec3, _, _>(*ctx, |x: f32, y: f32, z: f32| Vec3::new(x, y, z))?;
         Ok(Some(constr))
     }
 }
@@ -219,7 +217,7 @@ fn extend_class() {
 fn get_prototype() {
     pub struct X;
 
-    impl<'js> Trace<'js> for X {
+    unsafe impl<'js> Trace<'js> for X {
         fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
     }
 
@@ -232,7 +230,7 @@ fn get_prototype() {
         type Mutable = Readable;
 
         fn prototype(ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<Object<'js>>> {
-            let object = Object::new(ctx.clone())?;
+            let object = Object::new(*ctx)?;
             object.set("foo", "bar")?;
             Ok(Some(object))
         }
@@ -254,7 +252,7 @@ fn generic_types() {
         d: D,
     }
 
-    impl<'js, D: std::fmt::Debug> Trace<'js> for DebugPrinter<D> {
+    unsafe impl<'js, D: std::fmt::Debug> Trace<'js> for DebugPrinter<D> {
         fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
     }
 
@@ -267,11 +265,11 @@ fn generic_types() {
         type Mutable = Readable;
 
         fn prototype(ctx: &rbun::Ctx<'js>) -> rbun::Result<Option<Object<'js>>> {
-            let object = Object::new(ctx.clone())?;
+            let object = Object::new(*ctx)?;
             object.set(
                 "to_debug_string",
-                Function::new(ctx.clone(), |this: This<Class<DebugPrinter<D>>>| -> rbun::Result<String> {
-                    Ok(format!("{:?}", &this.0.borrow().d))
+                Function::new(*ctx, |this: This<Class<DebugPrinter<D>>>| -> rbun::Result<String> {
+                    Ok(format!("{:?}", this.0.borrow().d))
                 }),
             )?;
             Ok(Some(object))
@@ -283,8 +281,8 @@ fn generic_types() {
     }
 
     test_with(|ctx| {
-        let a = Class::instance(ctx.clone(), DebugPrinter { d: 42usize });
-        let b = Class::instance(ctx.clone(), DebugPrinter { d: "foo".to_string() });
+        let a = Class::instance(ctx, DebugPrinter { d: 42usize });
+        let b = Class::instance(ctx, DebugPrinter { d: "foo".to_string() });
 
         // Tests share one global scope (`let a` from `constructor` would
         // shadow a global property named `a`), so use distinct names.
@@ -352,7 +350,7 @@ fn macro_class() {
             .unwrap();
         assert_eq!(v, "43 43 true function 0 Counter");
 
-        let instance = Class::instance(ctx.clone(), Counter { n: 7 }).unwrap();
+        let instance = Class::instance(ctx, Counter { n: 7 }).unwrap();
         assert_eq!(instance.borrow().n, 7);
         instance.borrow_mut().n = 8;
         ctx.globals().set("c2", instance).unwrap();
@@ -360,5 +358,325 @@ fn macro_class() {
         assert_eq!(v, 9);
         let c2: Class<Counter> = ctx.globals().get("c2").unwrap();
         assert_eq!(c2.borrow().n, 9);
+    })
+}
+
+// ─── Behaviour of a class in script ───
+
+#[rbun::class(rename = "Account")]
+#[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+struct AccountClass<'js> {
+    balance: i64,
+    on_change: Option<Function<'js>>,
+    #[qjs(skip_trace)]
+    dropped: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for AccountClass<'_> {
+    fn drop(&mut self) {
+        if let Some(dropped) = &self.dropped {
+            dropped.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[rbun::methods(rename_all = "camelCase")]
+impl<'js> AccountClass<'js> {
+    #[qjs(constructor)]
+    fn new(balance: rbun::Opt<i64>) -> Self {
+        AccountClass { balance: balance.unwrap_or(0), on_change: None, dropped: None }
+    }
+
+    #[qjs(get, enumerable)]
+    fn balance(&self) -> i64 {
+        self.balance
+    }
+    #[qjs(set, rename = "balance")]
+    fn set_balance(&mut self, balance: i64) {
+        self.balance = balance;
+    }
+
+    fn on_change(&mut self, callback: Function<'js>) {
+        self.on_change = Some(callback);
+    }
+    /// Calls script while it borrows the instance.
+    fn notify(&self, ctx: rbun::Ctx<'js>) -> rbun::Result<rbun::Value<'js>> {
+        match &self.on_change {
+            Some(callback) => callback.call((self.balance,)),
+            None => Ok(rbun::Value::new_null(ctx)),
+        }
+    }
+
+    #[qjs(rename = rbun::PredefinedAtom::SymbolToPrimitive)]
+    fn to_primitive(&self) -> i64 {
+        self.balance
+    }
+
+    #[qjs(static)]
+    async fn load(balance: i64) -> Self {
+        tokio::task::yield_now().await;
+        AccountClass { balance, on_change: None, dropped: None }
+    }
+
+    #[qjs(skip)]
+    #[allow(dead_code)]
+    fn not_for_script(&self) -> Arc<AtomicBool> {
+        unreachable!()
+    }
+}
+
+impl<'js> IntoJs<'js> for AccountClass<'js> {
+    fn into_js(self, ctx: &rbun::Ctx<'js>) -> rbun::Result<rbun::Value<'js>> {
+        Class::instance(*ctx, self).into_js(ctx)
+    }
+}
+
+/// Runs `source` in a scope of its own, where it can use `Account`.
+fn with_account(source: &'static str) -> String {
+    test_with(move |ctx| {
+        Class::<AccountClass>::define(&ctx.globals()).unwrap();
+        let result = ctx.eval::<rbun::Value, _>(format!("(() => {{ {source} }})()"));
+        match result.catch(&ctx) {
+            Ok(value) => value.to_string_lossy(),
+            Err(error) => error.to_string(),
+        }
+    })
+}
+
+#[test]
+fn accessors() {
+    assert_eq!(with_account("const a = new Account(3); a.balance += 4; return a.balance"), "7");
+    assert_eq!(with_account("const keys = []; for (const key in new Account()) keys.push(key); return keys.join()"), "balance");
+    assert_eq!(with_account("return +new Account(12)"), "12");
+}
+
+#[test]
+fn methods_look_like_those_of_a_script_class() {
+    let same = with_account(
+        "class Script { notify() {} static load(balance) {} }
+         const look = (object, key) => { const { value, ...rest } = Object.getOwnPropertyDescriptor(object, key); return JSON.stringify([rest, value.name, value.length]) };
+         return [look(Script, 'load') === look(Account, 'load'), look(Script.prototype, 'notify') === look(Account.prototype, 'notify'),
+                 Account.name, Account.prototype.constructor === Account, 'notForScript' in Account.prototype].join()",
+    );
+    assert_eq!(same, "true,true,Account,true,false");
+}
+
+#[test]
+fn misuse_throws_type_errors() {
+    assert!(with_account("return Account(1)").contains("TypeError: Class constructor Account cannot be invoked without 'new'"));
+    assert!(with_account("return Account.prototype.notify.call({})").contains("TypeError: Expected `this` to be an instance of Account"));
+    assert!(with_account("return new (new Account().notify)()").contains("TypeError"));
+    assert!(with_account("return new Account('text')").contains("TypeError"));
+}
+
+/// Script can call into the instance again. Only a conflict with a mutable borrow fails.
+#[test]
+fn reentrancy() {
+    assert_eq!(with_account("const a = new Account(5); a.onChange((n) => a.balance + n); return a.notify()"), "10");
+    let conflict = with_account("const a = new Account(5); a.onChange(() => { a.balance = 1 }); return a.notify()");
+    assert!(conflict.contains("already borrowed"), "{conflict}");
+}
+
+#[test]
+fn async_static() {
+    test_with(|ctx| {
+        Class::<AccountClass>::define(&ctx.globals()).unwrap();
+        let promise: rbun::Promise = ctx.eval("Account.load(8)").unwrap();
+        let account: Class<AccountClass> = promise.finish().unwrap();
+        assert_eq!(account.borrow().balance, 8);
+    })
+}
+
+/// The instance holds a function that holds the instance: Rust to script to Rust.
+#[test]
+fn a_cycle_through_script_is_collected() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        rt.with(|ctx| {
+            let make: Function = ctx.eval("(account) => { account.onChange(() => account.balance); return account.notify() }").unwrap();
+            for round in 0..20 {
+                let account = AccountClass { balance: round, on_change: None, dropped: (round == 0).then(|| dropped.clone()) };
+                let account = Class::instance(ctx, account).unwrap();
+                assert_eq!(make.call::<_, i64>((account,)).unwrap(), round);
+            }
+            for _ in 0..10 {
+                ctx.run_gc();
+            }
+        });
+        assert!(dropped.load(Ordering::SeqCst));
+    })
+}
+
+/// What an instance holds stays alive as long as the instance does.
+#[test]
+fn a_traced_value_survives_collections() {
+    test_with(|ctx| {
+        Class::<AccountClass>::define(&ctx.globals()).unwrap();
+        ctx.eval::<(), _>("globalThis.survivor = new Account(1); survivor.onChange((() => { const big = { n: 41 }; return (n) => big.n + n })())").unwrap();
+        for _ in 0..5 {
+            ctx.run_gc();
+            ctx.eval::<(), _>("for (let i = 0; i < 1e5; i++) ({ i })").unwrap();
+        }
+        assert_eq!(ctx.eval::<i32, _>("survivor.notify()").unwrap(), 42);
+    })
+}
+
+#[rbun::class(frozen)]
+#[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+struct Buried<'js> {
+    promise: Promise<'js>,
+    array: TypedArray<'js, u8>,
+    #[qjs(skip_trace)]
+    dropped: Arc<AtomicBool>,
+}
+
+#[rbun::methods]
+impl<'js> Buried<'js> {}
+
+/// The values of a dead instance may be gone too. A destructor finds others in their
+/// place, of no particular class.
+impl Drop for Buried<'_> {
+    fn drop(&mut self) {
+        assert!(self.promise.result::<rbun::Value>().is_none());
+        let mut future = std::pin::pin!(self.promise.clone().into_future::<()>());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert!(self.array.is_empty());
+        assert!(self.array.to_vec().is_ok_and(|items| items.is_empty()) || self.array.to_vec().is_err());
+        assert!(self.array.arraybuffer().is_err());
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_destructor_that_uses_dead_values() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        rt.with(|ctx| {
+            for _ in 0..50 {
+                let promise = ctx.eval("Promise.resolve(1)").unwrap();
+                let array = TypedArray::new(ctx, vec![1, 2, 3]).unwrap();
+                Class::instance(ctx, Buried { promise, array, dropped: dropped.clone() }).unwrap();
+            }
+            for _ in 0..10 {
+                ctx.run_gc();
+            }
+        });
+        assert!(dropped.load(Ordering::SeqCst));
+    })
+}
+
+#[rbun::class]
+#[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+struct Large {
+    #[allow(dead_code)]
+    data: Vec<u8>,
+}
+
+static LARGE: AtomicUsize = AtomicUsize::new(0);
+static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
+
+#[rbun::methods]
+impl Large {
+    #[qjs(constructor)]
+    fn new(ctx: rbun::Ctx<'_>) -> Self {
+        let data = vec![1; 1 << 16];
+        ctx.report_memory(data.len());
+        MOST_LARGE.fetch_max(LARGE.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        Large { data }
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        LARGE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Script that makes 512 MB of garbage in one go does not need 512 MB.
+#[test]
+fn reported_memory_is_collected_in_time() {
+    test_with(|ctx| {
+        Class::<Large>::define(&ctx.globals()).unwrap();
+        ctx.eval::<(), _>("for (let i = 0; i < 8192; i++) new Large()").unwrap();
+        let most = MOST_LARGE.load(Ordering::SeqCst);
+        assert!(most < 4096, "{most} of 8192 were alive at once");
+    })
+}
+
+/// One destructor that panics does not keep the others from running.
+#[test]
+fn a_destructor_that_panics() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Bomb {
+        armed: bool,
+        dropped: Rc<Cell<usize>>,
+        disarmed: Rc<Cell<bool>>,
+    }
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+            assert!(!self.armed || self.disarmed.get(), "from a destructor");
+        }
+    }
+    test_with(|ctx| {
+        const COUNT: usize = 1000;
+        let (dropped, disarmed) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        for index in 0..COUNT {
+            let bomb = Bomb { armed: index % 100 == 50, dropped: dropped.clone(), disarmed: disarmed.clone() };
+            let holds_bomb = move || {
+                let bomb = &bomb;
+                bomb.armed
+            };
+            Function::new(ctx, holds_bomb).unwrap();
+        }
+        let mut panics = 0;
+        for _ in 0..30 {
+            panics += usize::from(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.run_gc())).is_err());
+        }
+        disarmed.set(true);
+        // The collector may take a few for alive, which are on the stack somewhere.
+        assert!(panics >= 5, "{panics} panics");
+        assert!(dropped.get() > COUNT - 50, "{} of {COUNT} were dropped", dropped.get());
+    })
+}
+
+#[derive(rbun::derive::Trace)]
+#[allow(dead_code)]
+enum Listener<'js, T> {
+    None,
+    Function(Function<'js>),
+    Named { name: String, extra: T },
+}
+
+#[rbun::class(frozen)]
+#[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+struct Statics<const N: usize>;
+
+#[rbun::methods]
+impl<const N: usize> Statics<N> {
+    #[qjs(static)]
+    fn size() -> usize {
+        N
+    }
+}
+
+/// Statics need a constructor to be on, but nobody can call that.
+#[test]
+fn statics_without_a_constructor() {
+    fn traces<'js, T: Trace<'js>>() -> bool {
+        T::TRACES
+    }
+    assert!(traces::<Listener<'_, u8>>());
+    assert!(!traces::<Statics<3>>());
+    test_with(|ctx| {
+        Class::<Statics<3>>::define(&ctx.globals()).unwrap();
+        assert_eq!(ctx.eval::<i32, _>("Statics.size()").unwrap(), 3);
+        let error = ctx.eval::<rbun::Value, _>("new Statics()").catch(&ctx).unwrap_err();
+        assert!(error.to_string().contains("TypeError: Statics has no constructor for JavaScript"), "{error}");
     })
 }

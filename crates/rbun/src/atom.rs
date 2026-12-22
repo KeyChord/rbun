@@ -1,70 +1,71 @@
-//! Property keys, mirroring `rquickjs::Atom`. A JavaScript property key is
-//! a string, a symbol, or (for arrays) an index; an [`Atom`] holds any of
-//! these as a value and is what [`Object::get`](crate::Object::get) & co.
-//! accept through [`IntoAtom`].
+//! Property keys. A key is a string, a symbol or an index. [`Object::get`] and the
+//! like take anything that implements [`IntoAtom`].
+//!
+//! [`Object::get`]: crate::Object::get
 
 use core::fmt;
 
+use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::runtime::Ctx;
 use crate::value::{FromJs, IntoJs, String as JsString, Symbol, Value};
 
+/// A property key.
 #[derive(Clone)]
 pub struct Atom<'js>(pub(crate) Value<'js>);
 
 impl<'js> Atom<'js> {
     pub fn from_str(ctx: Ctx<'js>, name: &str) -> Result<Self> {
-        Ok(Atom(ctx.intern(name)))
+        ctx.intern(name).map(Atom)
     }
 
-    /// Any string, symbol or number value.
-    pub fn from_value(ctx: Ctx<'js>, value: &Value<'js>) -> Result<Self> {
-        if value.is_string() || value.is_symbol() || value.is_number() {
+    /// The key that `object[value]` uses.
+    pub fn from_value(_ctx: Ctx<'js>, value: &Value<'js>) -> Result<Self> {
+        if value.is_number() || value.is_string() || value.is_symbol() {
             return Ok(Atom(value.clone()));
         }
-        // Objects and the rest coerce through `String(value)`, like
-        // `obj[value]` would.
-        let _ = ctx;
-        Ok(Atom(value.ctx().string(&value.to_string_lossy())))
+        value.coerce_to_string().map(|string| Atom(string.into_value()))
     }
 
     pub fn from_u32(ctx: Ctx<'js>, index: u32) -> Result<Self> {
-        Ok(Atom(Value::new_number(ctx, index as f64)))
+        index.into_atom(&ctx)
     }
 
-    pub fn from_predefined(ctx: Ctx<'js>, predefined: PredefinedAtom) -> Self {
-        Atom(ctx.string(predefined.as_str()))
+    pub fn from_predefined(ctx: Ctx<'js>, predefined: PredefinedAtom) -> Result<Self> {
+        if predefined.is_symbol() {
+            return Ok(Atom(ctx.well_known_symbol(predefined.as_str()).into_value()));
+        }
+        ctx.intern(predefined.as_str()).map(Atom)
     }
 
     pub fn ctx(&self) -> &Ctx<'js> {
         self.0.ctx()
     }
-
     pub fn is_symbol(&self) -> bool {
         self.0.is_symbol()
     }
 
-    /// The key as a Rust string (`String(key)`).
+    /// The key as a Rust string. For a symbol, that is `Symbol(description)`.
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> Result<std::string::String> {
-        if self.0.is_symbol() {
-            return Ok(self.0.to_string_lossy());
+        match self.0.as_symbol() {
+            Some(symbol) => symbol.to_text(),
+            None => self.0.coerce_to_string()?.to_string(),
         }
-        Ok(self.0.to_string_lossy())
     }
 
     pub fn to_js_string(&self) -> Result<JsString<'js>> {
-        JsString::from_str(*self.0.ctx(), &self.to_string()?)
+        match self.0.as_symbol() {
+            Some(symbol) => JsString::from_str(*self.ctx(), &symbol.to_text()?),
+            None => self.0.coerce_to_string(),
+        }
     }
 
-    pub fn to_value(&self) -> Result<Value<'js>> {
-        Ok(self.0.clone())
+    pub(crate) fn raw(&self) -> crate::ffi::RawValue {
+        self.0.raw()
     }
-
     pub fn as_value(&self) -> &Value<'js> {
         &self.0
     }
-
     pub fn into_value(self) -> Value<'js> {
         self.0
     }
@@ -75,113 +76,77 @@ impl fmt::Debug for Atom<'_> {
         write!(f, "Atom({:?})", self.0)
     }
 }
-
 impl PartialEq for Atom<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
-
 impl<'js> IntoJs<'js> for Atom<'js> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self.0)
     }
 }
-
 impl<'js> IntoJs<'js> for &Atom<'js> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self.0.clone())
     }
 }
-
 impl<'js> FromJs<'js> for Atom<'js> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Atom::from_value(*ctx, &value)
     }
 }
 
-/// Types usable as property keys.
+/// What can be a property key.
 pub trait IntoAtom<'js> {
     fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>>;
 }
 
-impl<'js> IntoAtom<'js> for Atom<'js> {
-    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(self)
-    }
-}
-impl<'js> IntoAtom<'js> for &Atom<'js> {
-    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(self.clone())
-    }
-}
-impl<'js> IntoAtom<'js> for Value<'js> {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_value(*ctx, &self)
-    }
-}
-impl<'js> IntoAtom<'js> for &Value<'js> {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_value(*ctx, self)
-    }
-}
-impl<'js> IntoAtom<'js> for Symbol<'js> {
-    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(Atom(self.into_value()))
-    }
-}
-impl<'js> IntoAtom<'js> for &Symbol<'js> {
-    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(Atom(self.as_value().clone()))
-    }
-}
-impl<'js> IntoAtom<'js> for JsString<'js> {
-    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(Atom(self.into_value()))
-    }
-}
-impl<'js> IntoAtom<'js> for &str {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_str(*ctx, self)
-    }
-}
-impl<'js> IntoAtom<'js> for std::string::String {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_str(*ctx, &self)
-    }
-}
-impl<'js> IntoAtom<'js> for &std::string::String {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_str(*ctx, self)
-    }
-}
-impl<'js> IntoAtom<'js> for std::borrow::Cow<'_, str> {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_str(*ctx, &self)
-    }
-}
-impl<'js> IntoAtom<'js> for &std::ffi::CStr {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Atom::from_str(*ctx, &self.to_string_lossy())
-    }
-}
-impl<'js> IntoAtom<'js> for PredefinedAtom {
-    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-        Ok(Atom::from_predefined(*ctx, self))
-    }
-}
-macro_rules! into_atom_number {
-    ($($t:ty),*) => {$(
+macro_rules! into_atom {
+    ($($t:ty: $this:ident, $ctx:ident => $atom:expr;)*) => {$(
         impl<'js> IntoAtom<'js> for $t {
-            fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
-                Ok(Atom(Value::new_number(*ctx, self as f64)))
+            fn into_atom(self, $ctx: &Ctx<'js>) -> Result<Atom<'js>> {
+                let $this = self;
+                $atom
             }
         }
     )*};
 }
-into_atom_number!(i8, i16, i32, i64, u8, u16, u32, u64, usize, isize, f64);
+into_atom! {
+    Atom<'js>: this, _ctx => Ok(this);
+    &Atom<'js>: this, _ctx => Ok(this.clone());
+    Value<'js>: this, ctx => Atom::from_value(*ctx, &this);
+    &Value<'js>: this, ctx => Atom::from_value(*ctx, this);
+    Symbol<'js>: this, _ctx => Ok(Atom(this.into_value()));
+    &Symbol<'js>: this, _ctx => Ok(Atom(this.as_value().clone()));
+    JsString<'js>: this, _ctx => Ok(Atom(this.into_value()));
+    &JsString<'js>: this, _ctx => Ok(Atom(this.as_value().clone()));
+    &str: this, ctx => Atom::from_str(*ctx, this);
+    std::string::String: this, ctx => Atom::from_str(*ctx, &this);
+    &std::string::String: this, ctx => Atom::from_str(*ctx, this);
+    std::borrow::Cow<'_, str>: this, ctx => Atom::from_str(*ctx, &this);
+    &std::ffi::CStr: this, ctx => Atom::from_str(*ctx, &this.to_string_lossy());
+    PredefinedAtom: this, ctx => Atom::from_predefined(*ctx, this);
+    f64: this, ctx => Ok(Atom(Value::new_number(*ctx, this)));
+}
 
-/// Types a property key can be read back as.
+macro_rules! into_atom_int {
+    ($($t:ty)*) => {$(
+        impl<'js> IntoAtom<'js> for $t {
+            #[inline]
+            fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
+                match i32::try_from(self) {
+                    Ok(index) => Ok(Atom(Value::new_int(*ctx, index))),
+                    // In digits, because not every wider integer is a number.
+                    Err(_) => ctx.string(&self.to_string()).map(Atom),
+                }
+            }
+        }
+    )*};
+}
+into_atom_int!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize);
+
+/// What a property key converts to.
 pub trait FromAtom<'js>: Sized {
     fn from_atom(atom: Atom<'js>) -> Result<Self>;
 }
@@ -208,23 +173,26 @@ impl<'js> FromAtom<'js> for JsString<'js> {
 }
 impl<'js> FromAtom<'js> for Symbol<'js> {
     fn from_atom(atom: Atom<'js>) -> Result<Self> {
-        let type_name = atom.0.type_name();
-        atom.0.into_symbol().ok_or_else(|| Error::new_from_js(type_name, "symbol"))
+        Symbol::from_value(atom.0)
     }
 }
 macro_rules! from_atom_number {
-    ($($t:ty),*) => {$(
+    ($($t:ty)*) => {$(
+        /// Object keys are strings, also the ones that are numbers.
         impl<'js> FromAtom<'js> for $t {
             fn from_atom(atom: Atom<'js>) -> Result<Self> {
-                let ctx = *atom.ctx();
-                <$t as FromJs<'js>>::from_js(&ctx, atom.0)
+                let Some(string) = atom.0.as_string() else {
+                    return atom.0.get();
+                };
+                string.to_string()?.parse().map_err(|_| Error::new_from_js("string", stringify!($t)))
             }
         }
     )*};
 }
-from_atom_number!(i8, i16, i32, i64, u8, u16, u32, u64, usize, isize, f64);
+from_atom_number!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize f64);
 
-/// Commonly used property names, mirroring `rquickjs::atom::PredefinedAtom`.
+/// Common property names, and the well-known symbols. The variants that
+/// [`is_symbol`](Self::is_symbol) is true for stand for `Symbol.iterator` and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum PredefinedAtom {
@@ -233,17 +201,18 @@ pub enum PredefinedAtom {
     FunctionKw, Debugger, With, Class, Const, Enum, Export, Extends, Import, Super, Implements,
     Interface, Let, Package, Private, Protected, Public, Static, Yield, Await, Empty, Length,
     Message, Errors, Stack, Name, ToString, ToLocaleString, ValueOf, Eval, Prototype,
-    Constructor, Configurable, Writable, Enumerable, Value, Get, Set, Of, Symbol, Iterator,
-    AsyncIterator, HasInstance, ToPrimitive, ToStringTag, Then, Resolve, Reject, Promise,
+    Constructor, Configurable, Writable, Enumerable, Value, Get, Set, Of, Symbol, SymbolIterator,
+    SymbolAsyncIterator, SymbolHasInstance, SymbolToPrimitive, SymbolToStringTag, Then, Resolve, Reject, Promise,
     Proxy, Revoke, Async, Exec, Groups, Status, Reason, GlobalThis, Done, Next, Values,
     Keys, Entries, Source, Flags, Global, Unicode, Raw, Callee, Caller, Arguments, Target,
     Apply, Call, Bind, Undefined, Object, Function, Array, Number, Boolean, String, Error,
     TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, InternalError,
-    Map, Set_, WeakMap, WeakSet, JSON, Math, Reflect, Date, RegExp, BigInt, Species, Match,
-    MatchAll, Replace, Search, Split, IsConcatSpreadable, Unscopables,
+    Map, Set_, WeakMap, WeakSet, JSON, Math, Reflect, Date, RegExp, BigInt, SymbolSpecies, SymbolMatch,
+    SymbolMatchAll, SymbolReplace, SymbolSearch, SymbolSplit, SymbolIsConcatSpreadable, SymbolUnscopables,
 }
 
 impl PredefinedAtom {
+    /// The name. For a symbol, what follows `Symbol.`.
     pub const fn as_str(self) -> &'static str {
         use PredefinedAtom::*;
         match self {
@@ -260,8 +229,8 @@ impl PredefinedAtom {
             Name => "name", ToString => "toString", ToLocaleString => "toLocaleString", ValueOf => "valueOf",
             Eval => "eval", Prototype => "prototype", Constructor => "constructor", Configurable => "configurable",
             Writable => "writable", Enumerable => "enumerable", Value => "value", Get => "get", Set => "set",
-            Of => "of", Symbol => "Symbol", Iterator => "iterator", AsyncIterator => "asyncIterator",
-            HasInstance => "hasInstance", ToPrimitive => "toPrimitive", ToStringTag => "toStringTag",
+            Of => "of", Symbol => "Symbol", SymbolIterator => "iterator", SymbolAsyncIterator => "asyncIterator",
+            SymbolHasInstance => "hasInstance", SymbolToPrimitive => "toPrimitive", SymbolToStringTag => "toStringTag",
             Then => "then", Resolve => "resolve", Reject => "reject", Promise => "Promise", Proxy => "Proxy",
             Revoke => "revoke", Async => "async", Exec => "exec", Groups => "groups", Status => "status",
             Reason => "reason", GlobalThis => "globalThis", Done => "done", Next => "next", Values => "values",
@@ -273,16 +242,15 @@ impl PredefinedAtom {
             ReferenceError => "ReferenceError", SyntaxError => "SyntaxError", EvalError => "EvalError",
             URIError => "URIError", InternalError => "InternalError", Map => "Map", Set_ => "Set",
             WeakMap => "WeakMap", WeakSet => "WeakSet", JSON => "JSON", Math => "Math", Reflect => "Reflect",
-            Date => "Date", RegExp => "RegExp", BigInt => "BigInt", Species => "species", Match => "match",
-            MatchAll => "matchAll", Replace => "replace", Search => "search", Split => "split",
-            IsConcatSpreadable => "isConcatSpreadable", Unscopables => "unscopables",
+            Date => "Date", RegExp => "RegExp", BigInt => "BigInt", SymbolSpecies => "species", SymbolMatch => "match",
+            SymbolMatchAll => "matchAll", SymbolReplace => "replace", SymbolSearch => "search", SymbolSplit => "split",
+            SymbolIsConcatSpreadable => "isConcatSpreadable", SymbolUnscopables => "unscopables",
         }
     }
 
-    /// Whether this is a well-known symbol (`Symbol.<name>`) rather than a
-    /// string key.
+    /// Whether this is a well-known symbol rather than a string.
     pub const fn is_symbol(self) -> bool {
         use PredefinedAtom::*;
-        matches!(self, Iterator | AsyncIterator | HasInstance | ToPrimitive | ToStringTag | Species | Match | MatchAll | Replace | Search | Split | IsConcatSpreadable | Unscopables)
+        matches!(self, SymbolIterator | SymbolAsyncIterator | SymbolHasInstance | SymbolToPrimitive | SymbolToStringTag | SymbolSpecies | SymbolMatch | SymbolMatchAll | SymbolReplace | SymbolSearch | SymbolSplit | SymbolIsConcatSpreadable | SymbolUnscopables)
     }
 }

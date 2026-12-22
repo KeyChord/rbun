@@ -1,10 +1,10 @@
-//! Ported from rquickjs-core `src/context/ctx.rs`, `src/context/base.rs`,
-//! `src/context/builder.rs`, `src/runtime/base.rs`.
+//! Ported from rquickjs-core `src/context/ctx.rs`, `src/context/base.rs` and
+//! `src/runtime/raw.rs`.
 
 mod common;
 
 use common::{js_thread, test_with};
-use rbun::context::{EvalOptions, intrinsic};
+use rbun::context::EvalOptions;
 use rbun::prelude::*;
 use rbun::{Array, CatchResultExt, Context, Function, JsLifetime, Module, Object, Promise, Runtime, Type, Value};
 
@@ -12,7 +12,7 @@ use rbun::{Array, CatchResultExt, Context, Function, JsLifetime, Module, Object,
 fn exports() {
     js_thread(|| {
         let runtime = Runtime::new().unwrap();
-        let ctx = Context::custom::<(intrinsic::Promise, intrinsic::Eval)>(&runtime).unwrap();
+        let ctx = Context::full(&runtime).unwrap();
         ctx.with(|ctx| {
             let (module, promise) = Module::declare(ctx, "test_exports", "export default async () => 1;")
                 .unwrap()
@@ -133,15 +133,15 @@ fn json_parse() {
 #[test]
 fn json_stringify() {
     test_with(|ctx| {
-        let obj_inner = Object::new(ctx.clone()).unwrap();
+        let obj_inner = Object::new(ctx).unwrap();
         obj_inner.set("b", 1).unwrap();
         obj_inner.set("c", true).unwrap();
 
-        let array_inner = Array::new(ctx.clone()).unwrap();
+        let array_inner = Array::new(ctx).unwrap();
         array_inner.set(0, 0).unwrap();
         array_inner.set(1, "foo").unwrap();
 
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.set("a", obj_inner).unwrap();
         obj.set("d", array_inner).unwrap();
 
@@ -199,26 +199,6 @@ fn basic() {
 }
 
 #[test]
-fn minimal() {
-    js_thread(|| {
-        let rt = Runtime::new().unwrap();
-        let ctx = Context::builder().with::<intrinsic::Eval>().build(&rt).unwrap();
-        ctx.with(|ctx| {
-            let val: i32 = ctx.eval(r#"1+1"#).unwrap();
-            assert_eq!(val, 2);
-        });
-    })
-}
-
-#[test]
-fn base() {
-    js_thread(|| {
-        let rt = Runtime::new().unwrap();
-        let _ = Context::base(&rt).unwrap();
-    })
-}
-
-#[test]
 fn module() {
     test_with(|ctx| {
         Module::evaluate(
@@ -240,9 +220,9 @@ fn module() {
 fn clone_ctx() {
     js_thread(|| {
         let rt = Runtime::new().unwrap();
-        let ctx = Context::builder().with::<intrinsic::Eval>().build(&rt).unwrap();
+        let ctx = Context::full(&rt).unwrap();
 
-        let ctx_clone = ctx.clone();
+        let ctx_clone = ctx;
 
         ctx.with(|ctx| {
             let val: i32 = ctx.eval(r#"1+1"#).unwrap();
@@ -269,60 +249,91 @@ fn exception() {
     });
 }
 
-// ─── context/builder.rs ───
-
-#[test]
-fn all_intrinsics() {
-    js_thread(|| {
-        let rt = Runtime::new().unwrap();
-        let ctx = Context::builder().with::<intrinsic::All>().build(&rt).unwrap();
-        let result: usize = ctx.with(|ctx| ctx.eval("1+1")).unwrap();
-        assert_eq!(result, 2);
-    })
-}
-
-// ─── runtime/base.rs ───
-
-#[test]
-fn base_runtime() {
-    js_thread(|| {
-        let rt = Runtime::new().unwrap();
-        rt.set_info("test runtime").unwrap();
-        rt.set_memory_limit(0xFFFF);
-        rt.set_gc_threshold(0xFF);
-        rt.run_gc();
-    })
-}
-
 // ─── runtime/raw.rs ───
-// Bun reports unhandled rejections through `process.on("unhandledRejection")`;
-// the host tracker is stored but not driven by the engine.
+
+/// rquickjs has a tracker for rejected promises. Here one hook gets every error that
+/// script leaves alone.
 #[test]
-#[ignore = "host promise rejection tracker is not wired to Bun's unhandled-rejection reporting"]
-fn promise_rejection_handler() {
+fn error_hook() {
+    use std::sync::{Arc, Mutex};
+
     js_thread(|| {
-        let counter = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let errors = Arc::new(Mutex::new(Vec::new()));
         let rt = Runtime::new().unwrap();
-        {
-            let counter = counter.clone();
-            rt.set_host_promise_rejection_tracker(Some(Box::new(move |_, _, _, is_handled| {
-                if !is_handled {
-                    *counter.lock().unwrap() += 1;
-                }
-            })));
-        }
-        let context = Context::full(&rt).unwrap();
-        context.with(|ctx| {
-            let _: core::result::Result<(), _> = ctx.eval(
+        let seen = errors.clone();
+        rt.set_error_hook(Some(Box::new(move |_ctx, error| {
+            seen.lock().unwrap().push(match error.as_object() {
+                Some(error) => error.get::<_, String>("message").unwrap(),
+                None => format!("not an object: {}", error.to_string_lossy()),
+            });
+        })));
+        rt.with(|ctx| {
+            let caught = ctx.eval::<(), _>(
                 r#"
-                const x = async () => {
-                    throw new Error("Uncaught")
-                }
-                x()
-                throw new Error("Caught")
+                (async () => { throw new Error("rejected") })();
+                (async () => { throw new Error("handled") })().catch(() => {});
+                setTimeout(() => { throw new Error("from a timer") }, 1);
+                setTimeout(() => { throw 42 }, 2);
+                throw new Error("caught")
             "#,
             );
+            assert!(caught.catch(&ctx).is_err());
+            ctx.run_until_idle();
+            // The event loop goes on after errors that nothing handles.
+            let timer: Promise = ctx.eval("new Promise((resolve) => setTimeout(resolve, 1, 'still here'))").unwrap();
+            assert_eq!(timer.finish::<String>().unwrap(), "still here");
         });
-        assert_eq!(*counter.lock().unwrap(), 1);
+        rt.set_error_hook(None);
+        assert_eq!(*errors.lock().unwrap(), ["rejected", "from a timer", "not an object: 42"]);
+    })
+}
+
+/// The hook does not get that error too, and the process goes on.
+#[test]
+fn report_an_error_from_the_error_hook() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    js_thread(|| {
+        let calls = Rc::new(Cell::new(0));
+        let rt = Runtime::new().unwrap();
+        let count = calls.clone();
+        rt.set_error_hook(Some(Box::new(move |ctx, _error| {
+            count.set(count.get() + 1);
+            let error = ctx.eval::<(), _>("throw new Error('expected on stderr: from the error hook')").unwrap_err();
+            ctx.report_error(error);
+        })));
+        rt.with(|ctx| {
+            ctx.eval::<(), _>("setTimeout(() => { throw new Error('the first') }, 1)").unwrap();
+            ctx.run_until_idle();
+            let timer: Promise = ctx.eval("new Promise((resolve) => setTimeout(resolve, 1, 'still here'))").unwrap();
+            assert_eq!(timer.finish::<String>().unwrap(), "still here");
+        });
+        rt.set_error_hook(None);
+        assert_eq!(calls.get(), 1);
+    })
+}
+
+/// Bun's loop cannot run inside itself.
+#[test]
+fn no_event_loop_inside_a_host_function() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.with(|ctx| {
+            let run = Function::new(ctx, move || matches!(rt.run_eval_source("1"), Err(rbun::Error::WouldBlock))).unwrap();
+            assert!(run.call::<_, bool>(()).unwrap());
+        });
+    })
+}
+
+#[test]
+#[should_panic(expected = "finish_process was called inside a function that script called")]
+fn finish_process_inside_a_host_function() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.with(|ctx| {
+            let finish = Function::new(ctx, move || -> () { rt.finish_process() }).unwrap();
+            let _ = finish.call::<_, ()>(());
+        });
     })
 }

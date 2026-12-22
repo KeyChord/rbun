@@ -1,9 +1,11 @@
-//! ES modules, mirroring `rquickjs::module::{Module, ModuleDef, Declarations, Exports}`.
+//! ES modules.
 //!
-//! Modules declared from Rust live in a per-runtime registry that the
-//! `Bun.plugin` installed at boot serves through `onResolve` / `onLoad`.
-//! Evaluation always goes through Bun's own loader, so declared modules can
-//! freely import Bun/Node builtins and files.
+//! Bun loads and links every module, so a module declared from Rust can import
+//! files, packages and `node:*`, and a file can import what Rust has declared. The
+//! declared ones are in a registry of the runtime, which Bun asks through a plugin.
+//! Their names are what script imports them by, in any module.
+//!
+//! See [`crate::loader`] for modules that are only made when script asks for them.
 
 use core::cell::RefCell;
 use core::marker::PhantomData;
@@ -11,381 +13,385 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::rc::Rc;
 
+use crate::ctx::{Ctx, change_lifetime, specifier_bytes};
 use crate::error::{Error, Result};
-use crate::ffi;
-use crate::function::{Function, Rest};
-use crate::runtime::{Ctx, Runtime};
+use crate::ffi::{self, RawGlobal, RawValue};
+use crate::function::call_host;
+use crate::object::Filter;
+use crate::runtime::current;
+use crate::utils::{FastHasher, format_error};
 use crate::value::{FromJs, IntoJs, Object, Promise, Value};
 
-/// Marker: a declared, not yet evaluated module.
+/// The state of a [`Module`] that is declared, and not evaluated yet.
 pub struct Declared;
-/// Marker: an evaluated module.
+/// The state of a [`Module`] whose evaluation has started.
 pub struct Evaluated;
 
-type DefEvaluate = dyn for<'js> Fn(Ctx<'js>) -> Result<Object<'js>>;
+type Evaluate = for<'js> fn(&Ctx<'js>, &Exports<'js>) -> Result<()>;
 
-pub(crate) enum ModuleSource {
-    /// JavaScript / TypeScript source; Bun transpiles it.
-    Source { contents: String, loader: &'static str },
-    /// A native module definition, evaluated when Bun first loads it.
-    Def(Rc<DefEvaluate>),
-    /// A ready-made exports object.
-    Exports(ffi::JSValueRef),
+enum ModuleSource {
+    /// Source, which Bun transpiles.
+    Source { contents: Rc<str>, loader: &'static str },
+    /// A [`ModuleDef`] that nothing has imported yet.
+    Def { evaluate: Evaluate, declared: Rc<[String]> },
+    /// What it exports.
+    Exports(Object<'static>),
 }
 
-pub(crate) struct ModuleEntry {
-    pub(crate) source: ModuleSource,
-    /// Stand-in for `import.meta` kept for API parity (Bun sets the real
-    /// `import.meta` itself).
-    pub(crate) meta: ffi::JSValueRef,
+struct ModuleEntry {
+    source: ModuleSource,
+    /// Its `import.meta`, or what goes on that once there is one.
+    meta: Option<Object<'static>>,
 }
 
 #[derive(Default)]
 pub(crate) struct ModuleRegistry {
-    pub(crate) entries: HashMap<String, ModuleEntry>,
-    eval_id: usize,
+    entries: HashMap<String, ModuleEntry, FastHasher>,
+    evals: usize,
 }
 
-impl ModuleRegistry {
-    pub(crate) fn next_eval_id(&self) -> usize {
-        self.eval_id
-    }
-    pub(crate) fn bump_eval_id(&mut self) {
-        self.eval_id += 1;
-    }
+/// Bun's keys for the modules in the registry start with this.
+const NAMESPACE: &str = "rbun:";
+
+/// Store a value in the runtime, which outlives it.
+fn store<'js>(object: Object<'js>) -> Object<'static> {
+    // SAFETY: the same type but for the lifetime. The runtime is never freed.
+    unsafe { change_lifetime(object) }
 }
 
-/// A module handle.
+/// The value that [`store`] was given, or another handle to it.
+fn stored<'js>(_ctx: &Ctx<'js>, object: Object<'static>) -> Object<'js> {
+    // SAFETY: the same type but for the lifetime, and of the runtime of `_ctx`.
+    unsafe { change_lifetime(object) }
+}
+
+// ─── Module ──────────────────────────────────────────────────────────────
+
+/// A module that was declared from Rust.
 pub struct Module<'js, T = Declared> {
     ctx: Ctx<'js>,
     name: String,
-    _state: PhantomData<T>,
+    state: PhantomData<T>,
 }
 
 impl<'js, T> Module<'js, T> {
+    fn new(ctx: Ctx<'js>, name: String) -> Self {
+        Module { ctx, name, state: PhantomData }
+    }
+
     pub fn ctx(&self) -> &Ctx<'js> {
         &self.ctx
     }
 
     pub fn name<N: FromJs<'js>>(&self) -> Result<N> {
-        N::from_js(&self.ctx, self.ctx.string(&self.name))
+        N::from_js(&self.ctx, self.ctx.string(&self.name)?)
     }
 
     pub fn name_str(&self) -> &str {
         &self.name
     }
 
-    /// The module's `import.meta`-like object registered from Rust.
+    /// The module's `import.meta`. What is set on it before the module is evaluated
+    /// is there for the module to see.
+    ///
+    /// Modules that use `import.meta` have one, and the object that this returns
+    /// before the module is loaded is a stand-in, from which the properties are
+    /// copied. So get it again rather than keep it.
     pub fn meta(&self) -> Result<Object<'js>> {
-        let raw = self
-            .ctx
-            .inner
-            .modules
-            .borrow()
-            .entries
-            .get(&self.name)
-            .map(|e| e.meta)
-            .ok_or_else(|| Error::new_loading(&self.name))?;
-        // SAFETY: protected while registered.
-        unsafe { Value::from_raw(self.ctx, raw) }
-            .into_object()
-            .ok_or_else(|| Error::new_loading(&self.name))
+        let find = || self.ctx.inner.modules.borrow().entries.get(&self.name).map(|entry| entry.meta.clone());
+        if let Some(meta) = find().ok_or_else(|| Error::new_loading_message(&self.name, "it was evicted"))? {
+            return Ok(stored(&self.ctx, meta));
+        }
+        let meta = Object::new(self.ctx)?;
+        if let Some(entry) = self.ctx.inner.modules.borrow_mut().entries.get_mut(&self.name) {
+            entry.meta = Some(store(meta.clone()));
+        }
+        Ok(meta)
     }
 }
 
 impl<'js> Module<'js, Declared> {
-    /// Declare a module from source. Bun transpiles TypeScript/JSX according
-    /// to the specifier's extension (defaults to JS). Re-declaring a name
-    /// replaces the previous module for future imports.
+    /// Declare a module from source. The extension of the name tells Bun what it
+    /// is: `.ts`, `.tsx`, `.jsx`, `.json` and so on, or else JavaScript.
+    ///
+    /// Declaring a name again replaces the module for the imports that come after.
     pub fn declare<N: Into<Vec<u8>>, S: Into<Vec<u8>>>(ctx: Ctx<'js>, name: N, source: S) -> Result<Self> {
         let name = String::from_utf8(name.into())?;
-        let contents = String::from_utf8(source.into())?;
-        let loader = match name.rsplit('.').next() {
-            Some("ts") | Some("mts") | Some("cts") => "ts",
-            Some("tsx") => "tsx",
-            Some("jsx") => "jsx",
-            Some("json") => "json",
-            _ => "js",
-        };
-        let meta = Object::new(ctx)?;
-        meta.set("url", name.as_str())?;
-        register(ctx, name.clone(), ModuleSource::Source { contents, loader }, meta.into_value());
-        Ok(Module { ctx, name, _state: PhantomData })
+        let contents = String::from_utf8(source.into())?.into();
+        let loader = loader_for(&name);
+        register(ctx, &name, ModuleSource::Source { contents, loader });
+        Ok(Module::new(ctx, name))
     }
 
-    /// Declare a native module from a [`ModuleDef`]. Like rquickjs the
-    /// definition is evaluated lazily, when the module is first imported.
+    /// Declare a module written in Rust. It is evaluated when something imports it.
     pub fn declare_def<D: ModuleDef, N: Into<Vec<u8>>>(ctx: Ctx<'js>, name: N) -> Result<Self> {
         let name = String::from_utf8(name.into())?;
-        let declarations = Declarations { names: RefCell::new(Vec::new()), _marker: PhantomData };
+        let declarations = Declarations { names: RefCell::default(), lifetime: PhantomData };
         D::declare(&declarations)?;
-        let declared = declarations.names.into_inner();
-        let evaluate: Rc<DefEvaluate> = Rc::new(move |cx: Ctx<'_>| {
-            let exports = Exports { object: Object::new(cx)?, declared: declared.clone() };
-            D::evaluate(&cx, &exports)?;
-            Ok(exports.object)
-        });
-        let meta = Object::new(ctx)?;
-        meta.set("url", name.as_str())?;
-        register(ctx, name.clone(), ModuleSource::Def(evaluate), meta.into_value());
-        Ok(Module { ctx, name, _state: PhantomData })
+        let declared = declarations.names.into_inner().into();
+        register(ctx, &name, ModuleSource::Def { evaluate: D::evaluate, declared });
+        Ok(Module::new(ctx, name))
     }
 
-    /// Evaluate the module: returns the evaluated handle and the promise of
-    /// its evaluation (resolving to the namespace object).
+    /// Evaluate the module. The promise is for its namespace.
     pub fn eval(self) -> Result<(Module<'js, Evaluated>, Promise<'js>)> {
         let promise = Module::import(&self.ctx, &self.name)?;
-        Ok((Module { ctx: self.ctx, name: self.name, _state: PhantomData }, promise))
+        Ok((Module::new(self.ctx, self.name), promise))
     }
 }
 
 impl<'js> Module<'js, Evaluated> {
-    /// The namespace object. Bun only exposes it once evaluation finished, so
-    /// this drives the event loop until the module's promise settles.
+    /// The namespace: an object with the exports. This runs the event loop until the
+    /// module is evaluated, as [`Promise::finish`] does.
     pub fn namespace(&self) -> Result<Object<'js>> {
-        let promise = Module::import(&self.ctx, &self.name)?;
-        promise.finish()
+        Module::import(&self.ctx, &self.name)?.finish()
     }
 
+    /// One of the exports. See [`namespace`](Self::namespace).
     pub fn get<N: AsRef<str>, V: FromJs<'js>>(&self, name: N) -> Result<V> {
         self.namespace()?.get(name.as_ref())
     }
 }
 
 impl<'js> Module<'js> {
-    /// `import(specifier)` through Bun's loader. The promise resolves to the
-    /// module namespace object.
+    /// `import(specifier)`: a promise for the namespace of a module. That is any
+    /// module, and not only one that was declared from Rust. A relative path starts
+    /// from [`Ctx::cwd`].
     pub fn import<S: AsRef<str>>(ctx: &Ctx<'js>, specifier: S) -> Result<Promise<'js>> {
-        let import = ctx.function("import")?;
-        let value: Value<'js> = import.call((specifier.as_ref(),))?;
-        value.into_promise().ok_or_else(|| Error::new_from_js("value", "promise"))
+        ctx.helper("import").call((specifier.as_ref(),))
     }
 
     /// Declare and evaluate a module from source.
     pub fn evaluate<N: Into<Vec<u8>>, S: Into<Vec<u8>>>(ctx: Ctx<'js>, name: N, source: S) -> Result<Promise<'js>> {
-        let (_module, promise) = Module::declare(ctx, name, source)?.eval()?;
-        Ok(promise)
+        Ok(Module::declare(ctx, name, source)?.eval()?.1)
     }
 
     /// Declare and evaluate a [`ModuleDef`].
     pub fn evaluate_def<D: ModuleDef, N: Into<Vec<u8>>>(ctx: Ctx<'js>, name: N) -> Result<Promise<'js>> {
-        let (_module, promise) = Module::declare_def::<D, _>(ctx, name)?.eval()?;
-        Ok(promise)
+        Ok(Module::declare_def::<D, _>(ctx, name)?.eval()?.1)
+    }
+
+    /// Evaluate a module that nothing else can import, and forget it afterwards.
+    pub(crate) fn evaluate_once(ctx: Ctx<'js>, source: String) -> Result<Promise<'js>> {
+        let name = {
+            let mut modules = ctx.inner.modules.borrow_mut();
+            modules.evals += 1;
+            format!("[rbun-eval-{}].js", modules.evals)
+        };
+        register(ctx, &name, ModuleSource::Source { contents: source.into(), loader: "js" });
+        ctx.helper("importOnce").call((name,))
     }
 }
 
-fn protect(value: &Value<'_>) -> ffi::JSValueRef {
-    // SAFETY: live value; kept protected while registered.
-    unsafe { ffi::JSValueProtect(value.ctx().raw(), value.as_raw()) };
-    value.as_raw()
-}
-
-fn register(ctx: Ctx<'_>, name: String, source: ModuleSource, meta: Value<'_>) {
-    let meta = protect(&meta);
-    let previous = ctx.inner.modules.borrow_mut().entries.insert(name.clone(), ModuleEntry { source, meta });
-    if let Some(previous) = previous {
-        // Re-declaration: make bun forget the old module so the next import
-        // loads the new source.
-        for key in [name.clone(), format!("rbun:{name}")] {
-            // SAFETY: the runtime's VM, on its thread; valid (ptr, len).
-            unsafe { ffi::bun_embed_vm_delete_module_registry_entry(ctx.vm(), key.as_ptr(), key.len()) };
-        }
-        // SAFETY: balances `protect` for the replaced entry.
-        unsafe {
-            ffi::JSValueUnprotect(ctx.raw(), previous.meta);
-            if let ModuleSource::Exports(exports) = previous.source {
-                ffi::JSValueUnprotect(ctx.raw(), exports);
-            }
-        }
+/// What Bun should read a module of this name as.
+fn loader_for(name: &str) -> &'static str {
+    // `./a.ts?raw` is TypeScript. An absolute path may have a `#` or `?` in it, and
+    // then what follows is hardly an extension.
+    let path = name.split(['?', '#']).next().unwrap_or(name);
+    match path.rsplit_once('.').map_or("", |(_, extension)| extension) {
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "jsx" => "jsx",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "json5" => "json5",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "txt" => "text",
+        _ => "js",
     }
 }
 
-impl ModuleRegistry {
-    /// Drop `name` from this registry (if declared through rbun) and from
-    /// Bun's module loader registry, in both the plain and `rbun:` keyed forms.
-    pub(crate) fn evict(&mut self, ctx: Ctx<'_>, name: &str) {
-        if let Some(previous) = self.entries.remove(name) {
-            // SAFETY: balances `protect` for the removed entry.
-            unsafe {
-                ffi::JSValueUnprotect(ctx.raw(), previous.meta);
-                if let ModuleSource::Exports(exports) = previous.source {
-                    ffi::JSValueUnprotect(ctx.raw(), exports);
-                }
-            }
-        }
-        for key in [name.to_string(), format!("rbun:{name}"), format!("file://{name}")] {
-            // SAFETY: the runtime's VM, on its thread; valid (ptr, len).
-            unsafe { ffi::bun_embed_vm_delete_module_registry_entry(ctx.vm(), key.as_ptr(), key.len()) };
-        }
+fn register(ctx: Ctx<'_>, name: &str, source: ModuleSource) {
+    let previous = ctx.inner.modules.borrow_mut().entries.insert(name.to_owned(), ModuleEntry { source, meta: None });
+    if previous.is_some() {
+        // So that the next import loads the new one.
+        forget(ctx, &format!("{NAMESPACE}{name}"));
     }
+}
+
+/// Have Bun load the module with this key again when it is next imported.
+fn forget(ctx: Ctx<'_>, key: &str) {
+    // SAFETY: the runtime's VM, on its thread. The call reads the key.
+    unsafe { ffi::bun_embed_vm_delete_module_registry_entry(ctx.inner.vm, specifier_bytes(key)) };
+}
+
+/// See [`Ctx::evict_module`].
+pub(crate) fn evict(ctx: Ctx<'_>, name: &str) {
+    let removed = ctx.inner.modules.borrow_mut().entries.remove(name);
+    if removed.is_some() {
+        forget(ctx, &format!("{NAMESPACE}{name}"));
+    }
+    // The key of a file is its path.
+    forget(ctx, name);
 }
 
 // ─── ModuleDef ───────────────────────────────────────────────────────────
 
-/// A native module: declares its export names, then fills them in.
+/// A module written in Rust.
 pub trait ModuleDef {
+    /// Tell the names of the exports.
     fn declare(declare: &Declarations<'_>) -> Result<()>;
+    /// Give each of them a value.
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()>;
 }
 
+/// The names that a [`ModuleDef`] exports.
 pub struct Declarations<'a> {
     names: RefCell<Vec<String>>,
-    _marker: PhantomData<&'a ()>,
+    lifetime: PhantomData<&'a ()>,
 }
 
 impl Declarations<'_> {
     pub fn declare<N: Into<Vec<u8>>>(&self, name: N) -> Result<&Self> {
         let name = String::from_utf8(name.into())?;
         let mut names = self.names.borrow_mut();
-        if names.iter().any(|n| *n == name) {
+        if names.contains(&name) {
             return Err(Error::DuplicateExports);
         }
         names.push(name);
-        drop(names);
         Ok(self)
     }
 
     pub fn declare_c_str(&self, name: &CStr) -> Result<&Self> {
-        self.declare(name.to_str().map_err(Error::Utf8)?)
-    }
-
-    pub fn declare_static(&self, name: &'static str) -> Result<&Self> {
-        self.declare(name)
+        self.declare(name.to_str()?)
     }
 }
 
+/// The exports of a [`ModuleDef`].
 pub struct Exports<'js> {
     object: Object<'js>,
-    declared: Vec<String>,
+    declared: Rc<[String]>,
 }
 
 impl<'js> Exports<'js> {
+    /// Give an export its value. If the definition has declared names, this must be
+    /// one of them.
     pub fn export<N: AsRef<str>, T: IntoJs<'js>>(&self, name: N, value: T) -> Result<&Self> {
         let name = name.as_ref();
-        if !self.declared.is_empty() && !self.declared.iter().any(|d| d == name) {
-            return Err(Error::new_loading_message("module", format!("export `{name}` was not declared")));
+        if !self.declared.is_empty() && !self.declared.iter().any(|declared| declared == name) {
+            return Err(Error::new_into_js_message("export", "module", format!("`{name}` was not declared")));
         }
         self.object.set(name, value)?;
         Ok(self)
     }
 
     pub fn export_c_str<T: IntoJs<'js>>(&self, name: &CStr, value: T) -> Result<&Self> {
-        self.export(name.to_str().map_err(Error::Utf8)?, value)
+        self.export(name.to_str()?, value)
     }
 
-    /// The exports object itself.
+    /// The object that has the exports as its properties.
     pub fn object(&self) -> &Object<'js> {
         &self.object
     }
 }
 
-// ─── Host hooks behind the bootstrap plugin ──────────────────────────────
+// ─── What Bun calls ──────────────────────────────────────────────────────
 
-pub(crate) fn install_hooks(rt: &Runtime) -> Result<()> {
-    rt.with(|ctx| {
-        let rbun: Object<'_> = ctx.globals().get("__rbun")?;
-        rbun.set("resolve", Function::new(ctx, host_resolve)?.with_name("resolve")?)?;
-        rbun.set("load", Function::new(ctx, host_load)?.with_name("load")?)?;
-        Ok(())
-    })
-}
-
-/// `__rbun.resolve(importer, specifier)`: registry hit → itself; otherwise
-/// ask the installed resolver and, when it claims the name, make sure the
-/// loader can actually declare it (so a resolver that accepts everything —
-/// as rquickjs-style resolvers commonly do — still lets `node:*`, files and
-/// packages fall through to Bun); else `undefined`.
-fn host_resolve<'js>(ctx: Ctx<'js>, importer: String, specifier: String) -> Result<Value<'js>> {
-    if std::env::var_os("RBUN_DEBUG").is_some() {
-        eprintln!("[rbun] resolve {specifier:?} from {importer:?}");
+/// `onResolve` of the plugin: the name of a module in the registry, or `None` to let
+/// Bun resolve it.
+pub(crate) fn host_resolve<'js>(ctx: Ctx<'js>, importer: String, specifier: String) -> Result<Option<String>> {
+    let inner = ctx.inner;
+    let is_declared = |name: &str| inner.modules.borrow().entries.contains_key(name);
+    if is_declared(&specifier) {
+        return Ok(Some(specifier));
     }
-    if ctx.inner.modules.borrow().entries.contains_key(&specifier) {
-        return Ok(ctx.string(&specifier));
+    let answer = (|| {
+        // A resolver or loader that imports something itself gets here again. That
+        // import is for Bun.
+        let Ok(mut resolver) = inner.resolver.try_borrow_mut() else { return Ok(None) };
+        let Some(resolver) = resolver.as_mut() else { return Ok(None) };
+        let name = resolver.resolve(&ctx, &importer, &specifier)?;
+        if is_declared(&name) {
+            return Ok(Some(name));
+        }
+        // Resolvers that accept every name are common, so ask the loader before
+        // keeping the name from Bun.
+        let Ok(mut loader) = inner.loader.try_borrow_mut() else { return Ok(None) };
+        let Some(loader) = loader.as_mut() else { return Ok(None) };
+        loader.load(&ctx, &name).map(|module| Some(module.name))
+    })();
+    if inner.debug {
+        match &answer {
+            Ok(Some(name)) => eprintln!("[rbun] {specifier:?} from {importer:?} is the module {name:?}"),
+            Ok(None) => eprintln!("[rbun] {specifier:?} from {importer:?} is for Bun"),
+            Err(Error::Exception) => eprintln!("[rbun] {specifier:?} from {importer:?} threw an exception"),
+            Err(error) => eprintln!("[rbun] {specifier:?} from {importer:?} is for Bun: {error}"),
+        }
     }
-    let resolved = {
-        let mut resolver = ctx.inner.resolver.borrow_mut();
-        let Some(resolver) = resolver.as_mut() else {
-            return Ok(Value::new_undefined(ctx));
-        };
-        match resolver.resolve(&ctx, &importer, &specifier) {
-            Ok(resolved) => resolved,
-            Err(Error::Exception) => {
-                let _ = ctx.catch();
-                return Ok(Value::new_undefined(ctx));
-            }
-            Err(_) => return Ok(Value::new_undefined(ctx)),
-        }
-    };
-    if ctx.inner.modules.borrow().entries.contains_key(&resolved) {
-        return Ok(ctx.string(&resolved));
-    }
-    let loaded = {
-        let mut loader = ctx.inner.loader.borrow_mut();
-        match loader.as_mut() {
-            Some(loader) => loader.load(&ctx, &resolved),
-            None => return Ok(Value::new_undefined(ctx)),
-        }
-    };
-    match loaded {
-        Ok(_) => Ok(ctx.string(&resolved)),
-        Err(Error::Exception) => {
-            let _ = ctx.catch();
-            Ok(Value::new_undefined(ctx))
-        }
-        Err(_) => Ok(Value::new_undefined(ctx)),
+    match answer {
+        Err(Error::Resolving { .. } | Error::Loading { .. }) => Ok(None),
+        answer => answer,
     }
 }
 
-/// `__rbun.load(name)`: registry entry as `{contents, loader}` /
-/// `{exports}`, evaluating native definitions on first load.
-fn host_load<'js>(ctx: Ctx<'js>, name: String, _rest: Rest<Value<'js>>) -> Result<Value<'js>> {
-    if std::env::var_os("RBUN_DEBUG").is_some() {
-        eprintln!("[rbun] load {name:?}");
+/// `onLoad` of the plugin.
+pub(crate) fn host_load<'js>(ctx: Ctx<'js>, name: String) -> Result<Object<'js>> {
+    enum Load<'js> {
+        Source(Rc<str>, &'static str),
+        Def(Evaluate, Rc<[String]>),
+        Exports(Object<'js>),
     }
-    if !ctx.inner.modules.borrow().entries.contains_key(&name) {
-        let mut loader = ctx.inner.loader.borrow_mut();
-        match loader.as_mut() {
-            Some(loader) => {
-                loader.load(&ctx, &name)?;
-            }
-            None => return Ok(Value::new_undefined(ctx)),
-        }
-    }
+    let load = match ctx.inner.modules.borrow().entries.get(&name).map(|entry| &entry.source) {
+        Some(ModuleSource::Source { contents, loader }) => Load::Source(contents.clone(), loader),
+        Some(ModuleSource::Def { evaluate, declared }) => Load::Def(*evaluate, declared.clone()),
+        Some(ModuleSource::Exports(exports)) => Load::Exports(stored(&ctx, exports.clone())),
+        None => return Err(Error::new_loading_message(name, "no such module is declared")),
+    };
     let result = Object::new(ctx)?;
-    enum Pending<'js> {
-        Source(String, &'static str),
-        Exports(Value<'js>),
-        Def(Rc<DefEvaluate>),
-    }
-    let pending = {
-        let registry = ctx.inner.modules.borrow();
-        let Some(entry) = registry.entries.get(&name) else {
-            return Ok(Value::new_undefined(ctx));
-        };
-        match &entry.source {
-            ModuleSource::Source { contents, loader } => Pending::Source(contents.clone(), loader),
-            // SAFETY: protected while registered.
-            ModuleSource::Exports(exports) => Pending::Exports(unsafe { Value::from_raw(ctx, *exports) }),
-            ModuleSource::Def(evaluate) => Pending::Def(evaluate.clone()),
+    let exports = match load {
+        Load::Source(contents, loader) => {
+            result.set("contents", &*contents)?;
+            result.set("loader", loader)?;
+            return Ok(result);
+        }
+        Load::Exports(exports) => exports,
+        Load::Def(evaluate, declared) => {
+            let exports = Exports { object: Object::new(ctx)?, declared };
+            evaluate(&ctx, &exports)?;
+            if let Some(entry) = ctx.inner.modules.borrow_mut().entries.get_mut(&name) {
+                entry.source = ModuleSource::Exports(store(exports.object.clone()));
+            }
+            exports.object
         }
     };
-    match pending {
-        Pending::Source(contents, loader) => {
-            result.set("contents", contents)?;
-            result.set("loader", loader)?;
+    result.set("exports", exports)?;
+    result.set("loader", "object")?;
+    Ok(result)
+}
+
+/// Bun calls this with each new `import.meta`, on any thread that runs script.
+pub(crate) unsafe extern "C" fn import_meta_callback(_global: RawGlobal, key: RawValue, meta: RawValue) {
+    // Bun runs `new Worker()` on a thread of its own, without an rbun runtime.
+    let Some(inner) = current() else { return };
+    call_host(inner, |ctx| {
+        // SAFETY: Bun keeps both alive during the call.
+        let (key, meta) = unsafe { (Value::from_raw(ctx, key), Value::from_raw(ctx, meta)) };
+        let Ok(meta) = meta.try_into_object() else { return };
+        if let Err(error) = declared_meta(&ctx, &key, &meta) {
+            eprintln!("rbun: could not set up import.meta: {}", format_error(&ctx, error));
         }
-        Pending::Exports(exports) => {
-            result.set("exports", exports)?;
+        let hook = inner.import_meta_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook(ctx, key, meta);
         }
-        Pending::Def(evaluate) => {
-            let exports = evaluate(ctx)?;
-            // Cache the evaluated exports so re-imports see the same object.
-            let raw = protect(exports.as_value());
-            if let Some(entry) = ctx.inner.modules.borrow_mut().entries.get_mut(&name) {
-                entry.source = ModuleSource::Exports(raw);
-            }
-            result.set("exports", exports)?;
-        }
+    });
+}
+
+/// Make the real `import.meta` of a declared module the one that [`Module::meta`]
+/// returns, with what was set on that so far.
+fn declared_meta<'js>(ctx: &Ctx<'js>, key: &Value<'js>, meta: &Object<'js>) -> Result<()> {
+    let Some(key) = key.as_string() else { return Ok(()) };
+    let key = key.to_string()?;
+    let Some(name) = key.strip_prefix(NAMESPACE) else { return Ok(()) };
+    let stand_in = match ctx.inner.modules.borrow_mut().entries.get_mut(name) {
+        Some(entry) => entry.meta.replace(store(meta.clone())),
+        None => return Ok(()),
+    };
+    let Some(stand_in) = stand_in.map(|object| stored(ctx, object)) else { return Ok(()) };
+    for property in stand_in.own_props::<Value<'js>, Value<'js>>(Filter::default()) {
+        let (key, value) = property?;
+        meta.set(key, value)?;
     }
-    Ok(result.into_value())
+    Ok(())
 }

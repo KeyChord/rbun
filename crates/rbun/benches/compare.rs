@@ -44,6 +44,13 @@ return objs.filter(o => o.nested.ok).map(o => o.tags[1]).reduce((a, b) => a + b,
 
 const CALL_HOST_LOOP: &str = "(() => { let acc = 0; for (let i = 0; i < 1000; i++) acc += host(i); return acc; })()";
 
+const METHOD_LOOP: &str = "(() => { const counter = new Counter(); for (let i = 0; i < 1000; i++) counter.add(i); return counter.total(); })()";
+
+/// Text as an application passes it: mostly ASCII, or not at all.
+fn texts() -> [(&'static str, String); 2] {
+    [("ascii", "The quick brown fox jumps over the lazy dog. ".repeat(90)), ("cjk", "日本語のテキスト、".repeat(400))]
+}
+
 const JSON_DOC: &str = r#"{"users":[{"id":1,"name":"a","tags":["x","y"],"nested":{"k":1.5,"ok":true}},{"id":2,"name":"b","tags":[],"nested":{"k":-2,"ok":false}},{"id":3,"name":"c","tags":["z"],"nested":{"k":0,"ok":true}}],"count":3,"meta":{"page":1,"total":10,"note":"lorem ipsum dolor sit amet"}}"#;
 
 const MODULE_SRC: &str = r#"
@@ -57,14 +64,13 @@ mod qjs {
     use rquickjs::{Context, Function, Module, Object, Runtime};
 
     pub struct Engine {
-        pub rt: Runtime,
         pub ctx: Context,
     }
 
     pub fn engine() -> Engine {
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
-        Engine { rt, ctx }
+        Engine { ctx }
     }
 
     pub fn eval_i32(engine: &Engine, src: &str) -> i32 {
@@ -136,22 +142,57 @@ mod qjs {
             acc
         })
     }
+
+    #[rquickjs::class]
+    #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
+    pub struct Counter {
+        total: i32,
+    }
+
+    #[rquickjs::methods]
+    impl Counter {
+        #[qjs(constructor)]
+        pub fn new() -> Self {
+            Counter { total: 0 }
+        }
+        pub fn add(&mut self, value: i32) {
+            self.total += value;
+        }
+        pub fn total(&self) -> i32 {
+            self.total
+        }
+    }
+
+    pub fn call_class_method(engine: &Engine, src: &str) -> i32 {
+        engine.ctx.with(|ctx| {
+            rquickjs::Class::<Counter>::define(&ctx.globals()).unwrap();
+            ctx.eval::<i32, _>(src).unwrap()
+        })
+    }
+
+    pub fn string_roundtrip(engine: &Engine, text: &str) -> usize {
+        engine.ctx.with(|ctx| {
+            let value = rquickjs::String::from_str(ctx.clone(), text).unwrap();
+            value.to_string().unwrap().len()
+        })
+    }
 }
 
 // ─── rbun side ───────────────────────────────────────────────────────────
 
+// `benchmark.yaml` runs this file with earlier versions too, whose `Ctx` is not `Copy`.
+#[allow(clippy::clone_on_copy)]
 mod bun {
     use rbun::{Context, Function, Module, Object, Runtime};
 
     pub struct Engine {
-        pub rt: Runtime,
         pub ctx: Context,
     }
 
     pub fn engine() -> Engine {
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
-        Engine { rt, ctx }
+        Engine { ctx }
     }
 
     pub fn eval_i32(engine: &Engine, src: &str) -> i32 {
@@ -223,6 +264,40 @@ mod bun {
             acc
         })
     }
+
+    #[rbun::class]
+    #[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+    pub struct Counter {
+        total: i32,
+    }
+
+    #[rbun::methods]
+    impl Counter {
+        #[qjs(constructor)]
+        pub fn new() -> Self {
+            Counter { total: 0 }
+        }
+        pub fn add(&mut self, value: i32) {
+            self.total += value;
+        }
+        pub fn total(&self) -> i32 {
+            self.total
+        }
+    }
+
+    pub fn call_class_method(engine: &Engine, src: &str) -> i32 {
+        engine.ctx.with(|ctx| {
+            rbun::Class::<Counter>::define(&ctx.globals()).unwrap();
+            ctx.eval::<i32, _>(src).unwrap()
+        })
+    }
+
+    pub fn string_roundtrip(engine: &Engine, text: &str) -> usize {
+        engine.ctx.with(|ctx| {
+            let value = rbun::String::from_str(ctx.clone(), text).unwrap();
+            value.to_string().unwrap().len()
+        })
+    }
 }
 
 // ─── Benchmarks ──────────────────────────────────────────────────────────
@@ -272,6 +347,28 @@ fn call_host_function(c: &mut Criterion) {
     group.bench_function("rquickjs", |b| b.iter(|| black_box(qjs::call_host_function(&q, CALL_HOST_LOOP))));
     group.bench_function("rbun", |b| b.iter(|| black_box(bun::call_host_function(&r, CALL_HOST_LOOP))));
     group.finish();
+}
+
+fn call_class_method(c: &mut Criterion) {
+    let mut group = c.benchmark_group("call_class_method");
+    group.throughput(Throughput::Elements(1000));
+    let q = qjs::engine();
+    let r = bun::engine();
+    group.bench_function("rquickjs", |b| b.iter(|| black_box(qjs::call_class_method(&q, METHOD_LOOP))));
+    group.bench_function("rbun", |b| b.iter(|| black_box(bun::call_class_method(&r, METHOD_LOOP))));
+    group.finish();
+}
+
+fn string_roundtrip(c: &mut Criterion) {
+    let q = qjs::engine();
+    let r = bun::engine();
+    for (name, text) in texts() {
+        let mut group = c.benchmark_group(format!("string_{name}"));
+        group.throughput(Throughput::Bytes(text.len() as u64));
+        group.bench_function("rquickjs", |b| b.iter(|| black_box(qjs::string_roundtrip(&q, &text))));
+        group.bench_function("rbun", |b| b.iter(|| black_box(bun::string_roundtrip(&r, &text))));
+        group.finish();
+    }
 }
 
 fn object_properties(c: &mut Criterion) {
@@ -341,6 +438,6 @@ fn promise_roundtrip(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(30).measurement_time(Duration::from_secs(3)).warm_up_time(Duration::from_secs(1));
-    targets = runtime_create, eval_expression, call_js_function, call_host_function, object_properties, json_roundtrip, scripts, module_evaluate, promise_roundtrip
+    targets = runtime_create, eval_expression, call_js_function, call_host_function, call_class_method, object_properties, string_roundtrip, json_roundtrip, scripts, module_evaluate, promise_roundtrip
 }
 criterion_main!(benches);

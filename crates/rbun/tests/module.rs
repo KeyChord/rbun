@@ -50,9 +50,9 @@ fn from_rust_def_eval() {
 #[test]
 fn import_native() {
     test_with(|ctx| {
-        Module::declare_def::<RustModule, _>(ctx.clone(), "rust_mod").unwrap();
+        Module::declare_def::<RustModule, _>(ctx, "rust_mod").unwrap();
         Module::evaluate(
-            ctx.clone(),
+            ctx,
             "test_import_native",
             r#"
             import { hello } from "rust_mod";
@@ -72,7 +72,7 @@ fn import_native() {
 fn import_async() {
     test_with(|ctx| {
         Module::declare(
-            ctx.clone(),
+            ctx,
             "rust_mod_async",
             "
             async function foo(){
@@ -83,7 +83,7 @@ fn import_async() {
         )
         .unwrap();
         Module::evaluate(
-            ctx.clone(),
+            ctx,
             "test_import_async",
             r#"
             import { hello } from "rust_mod_async";
@@ -101,7 +101,7 @@ fn import_async() {
 #[test]
 fn import() {
     test_with(|ctx| {
-        Module::declare_def::<RustModule, _>(ctx.clone(), "rust_mod_import").unwrap();
+        Module::declare_def::<RustModule, _>(ctx, "rust_mod_import").unwrap();
         let val: Object = Module::import(&ctx, "rust_mod_import").unwrap().finish().unwrap();
         let hello: StdString = val.get("hello").unwrap();
 
@@ -116,17 +116,15 @@ fn import_crashing() {
         let runtime = Runtime::new().unwrap();
         let ctx = Context::full(&runtime).unwrap();
         ctx.with(|ctx| {
-            Module::declare_def::<CrashingRustModule, _>(ctx.clone(), "bad_rust_mod").unwrap();
+            Module::declare_def::<CrashingRustModule, _>(ctx, "bad_rust_mod").unwrap();
             let _: Value = Module::import(&ctx, "bad_rust_mod").catch(&ctx).unwrap().finish().catch(&ctx).unwrap();
         });
     })
 }
 
-/// Bun's module loader is not re-entrant: synchronously evaluating another
-/// module (`Module::evaluate(..).finish()`) from inside a host function that
-/// runs during module evaluation crashes the VM.
+/// The event loop cannot run inside a function that script called, so waiting for a
+/// module there fails, rather than crash.
 #[test]
-#[ignore = "nested synchronous module evaluation from a host call is not supported by Bun's loader"]
 fn eval_crashing_module_inside_module() {
     js_thread(|| {
         let runtime = Runtime::new().unwrap();
@@ -134,12 +132,18 @@ fn eval_crashing_module_inside_module() {
 
         ctx.with(|ctx| {
             let globals = ctx.globals();
-            let eval_crashing = |ctx: Ctx| Module::evaluate(ctx, "test2_crash", "throw new Error(1)").map(|x| x.finish::<()>());
-            let function = Function::new(ctx.clone(), eval_crashing).unwrap();
+            let eval_crashing = |ctx: Ctx| {
+                let promise = Module::evaluate(ctx, "test2_crash", "throw new Error(1)")?;
+                let result = promise.finish::<()>();
+                assert!(matches!(result, Err(Error::WouldBlock)), "{result:?}");
+                result
+            };
+            let function = Function::new(ctx, eval_crashing).unwrap();
             globals.set("eval_crashing", function).unwrap();
 
             let res = Module::evaluate(ctx, "test_crash", " eval_crashing(); ").unwrap().finish::<()>();
-            assert!(res.is_err())
+            let error = rbun::format_error(&ctx, res.unwrap_err());
+            assert!(error.contains("cannot settle"), "{error}");
         });
     })
 }
@@ -183,7 +187,7 @@ fn access_before_fully_evaluating_module() {
 fn from_javascript() {
     test_with(|ctx| {
         let (module, promise) = Module::declare(
-            ctx.clone(),
+            ctx,
             "Test",
             r#"
         export var a = 2;
@@ -234,7 +238,7 @@ impl Loader for TestLoader {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rbun::Result<Module<'js>> {
         if name == "test" {
             Module::declare(
-                ctx.clone(),
+                *ctx,
                 "test",
                 r#"
                   export const n = 123;
@@ -281,7 +285,7 @@ fn resolving_error() {
         rt.set_loader(TestResolver, TestLoader);
         ctx.with(|ctx| {
             Module::evaluate(
-                ctx.clone(),
+                ctx,
                 "loader_error",
                 r#"
                   import { n, s } from "test_";
@@ -328,7 +332,7 @@ fn import_meta_hook_decorates_disk_module() {
         );
 
         let injected: StdString = ctx.with(|ctx| {
-            Module::evaluate(ctx.clone(), "import_meta_probe.js", source)
+            Module::evaluate(ctx, "import_meta_probe.js", source)
                 .catch(&ctx)
                 .unwrap()
                 .finish::<()>()
@@ -345,4 +349,152 @@ fn import_meta_hook_decorates_disk_module() {
         seen.iter().any(|specifier| specifier.contains("probe.ts")),
         "hook should fire for the disk module, saw: {seen:?}"
     );
+}
+
+// ─── rbun's own ───
+
+/// What Rust sets on the `import.meta` of a declared module is there for the module,
+/// and the other way around.
+#[test]
+fn import_meta_of_a_declared_module() {
+    test_with(|ctx| {
+        let module = Module::declare(ctx, "with_meta.js", "import.meta.fromScript = import.meta.fromRust + 1; export const url = import.meta.url;").unwrap();
+        module.meta().unwrap().set("fromRust", 41).unwrap();
+        let (module, promise) = module.eval().unwrap();
+        promise.finish::<()>().catch(&ctx).unwrap();
+        assert_eq!(module.meta().unwrap().get::<_, i32>("fromScript").unwrap(), 42);
+        assert!(module.get::<_, StdString>("url").unwrap().contains("with_meta.js"));
+    })
+}
+
+/// Declaring a name again, and evicting it.
+#[test]
+fn replace_and_evict_a_declared_module() {
+    test_with(|ctx| {
+        let load = || -> rbun::Result<i32> { Module::import(&ctx, "replaced")?.finish::<Object>()?.get("value") };
+        Module::declare(ctx, "replaced", "export const value = 1").unwrap();
+        assert_eq!(load().unwrap(), 1);
+        Module::declare(ctx, "replaced", "export const value = 2").unwrap();
+        assert_eq!(load().unwrap(), 2);
+        ctx.evict_module("replaced");
+        assert!(rbun::format_error(&ctx, load().unwrap_err()).contains("Cannot find"));
+    })
+}
+
+#[test]
+fn evict_a_file() {
+    test_with(|ctx| {
+        let dir = tempfile::tempdir().unwrap();
+        // Characters that mean something in a URL.
+        let path = dir.path().canonicalize().unwrap().join("with space#and%20more.js");
+        let load = || -> i32 {
+            Module::import(&ctx, path.to_str().unwrap()).unwrap().finish::<Object>().catch(&ctx).unwrap().get("value").unwrap()
+        };
+        std::fs::write(&path, "export const value = 1").unwrap();
+        assert_eq!(load(), 1);
+        std::fs::write(&path, "export const value = 2").unwrap();
+        assert_eq!(load(), 1);
+        ctx.evict_module(path.to_str().unwrap());
+        assert_eq!(load(), 2);
+    })
+}
+
+/// The extension says what the source is, also with a query behind it.
+#[test]
+fn typescript_with_a_query() {
+    test_with(|ctx| {
+        let module = Module::declare(ctx, "typed.ts?version=2", "export const value: number = 3 as number;").unwrap();
+        assert_eq!(module.eval().unwrap().0.get::<_, i32>("value").unwrap(), 3);
+    })
+}
+
+struct Failing;
+
+impl Resolver for Failing {
+    fn resolve<'js>(&mut self, ctx: &Ctx<'js>, base: &str, name: &str) -> rbun::Result<String> {
+        match name {
+            "failing:resolve" => Err(rbun::Exception::throw_type(ctx, "the resolver failed")),
+            "failing:load" | "failing:unknown" => Ok(name.into()),
+            // Only what nobody else knows gets here again.
+            "failing:recursive" => {
+                let nested: rbun::Promise = Module::import(ctx, "node:os")?;
+                drop(nested);
+                Err(Error::new_resolving(base, name))
+            }
+            _ => Err(Error::new_resolving(base, name)),
+        }
+    }
+}
+impl Loader for Failing {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rbun::Result<Module<'js>> {
+        match name {
+            "failing:load" => Err(rbun::Exception::throw_range(ctx, "the loader failed")),
+            _ => Err(Error::new_loading(name)),
+        }
+    }
+}
+
+/// An error in a resolver or loader reaches the import. Only "I don't know that module"
+/// makes Bun resolve it.
+#[test]
+fn errors_in_the_loader_are_not_swallowed() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.set_loader(Failing, Failing);
+        rt.with(|ctx| {
+            let import = |name: &str| {
+                let result = Module::import(&ctx, name).and_then(|promise| promise.finish::<Value>());
+                result.map(drop).map_err(|error| rbun::format_error(&ctx, error)).unwrap_err()
+            };
+            assert!(import("failing:resolve").contains("the resolver failed"));
+            assert!(import("failing:load").contains("the loader failed"));
+            for unknown in ["failing:unknown", "failing:recursive"] {
+                let error = import(unknown);
+                assert!(error.contains("Cannot find") || error.contains("not found"), "{error}");
+            }
+        })
+    })
+}
+
+struct Doubled;
+
+impl ModuleDef for Doubled {
+    fn declare(define: &Declarations) -> rbun::Result<()> {
+        define.declare("a")?;
+        assert!(matches!(define.declare("a"), Err(Error::DuplicateExports)));
+        Ok(())
+    }
+    fn evaluate<'js>(_ctx: &Ctx<'js>, exports: &Exports<'js>) -> rbun::Result<()> {
+        assert!(exports.export("b", 1).is_err());
+        exports.export("a", 1)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn exports_have_to_be_declared() {
+    test_with(|ctx| {
+        let module: Object = Module::evaluate_def::<Doubled, _>(ctx, "doubled").unwrap().finish().catch(&ctx).unwrap();
+        assert_eq!(module.keys::<StdString>().collect::<rbun::Result<Vec<_>>>().unwrap(), ["a"]);
+    })
+}
+
+/// A `Worker` runs script on a thread that has no rbun runtime.
+#[test]
+fn a_worker_is_left_alone_by_the_hooks() {
+    js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.set_import_meta_hook(Some(Box::new(|_ctx, _specifier, meta| meta.set("hooked", true).unwrap())));
+        rt.with(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("worker.js");
+            std::fs::write(&path, "postMessage(String(import.meta.hooked))").unwrap();
+            let run: Function = ctx
+                .eval("(path) => new Promise((resolve, reject) => { const worker = new Worker(path); worker.onmessage = ({ data }) => { worker.terminate(); resolve(data) }; worker.onerror = reject; })")
+                .unwrap();
+            let answer: rbun::Promise = run.call((path.to_str().unwrap(),)).unwrap();
+            assert_eq!(answer.finish::<StdString>().catch(&ctx).unwrap(), "undefined");
+        });
+        rt.set_import_meta_hook(None);
+    })
 }

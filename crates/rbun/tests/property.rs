@@ -15,7 +15,7 @@ use std::string::String as StdString;
 #[test]
 fn property_with_undefined() {
     test_with(|ctx| {
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.prop("key", ()).unwrap();
 
         let _: () = obj.get("key").unwrap();
@@ -32,7 +32,7 @@ fn property_with_undefined() {
 #[test]
 fn property_with_value() {
     test_with(|ctx| {
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.prop("key", "str").unwrap();
 
         let s: StdString = obj.get("key").unwrap();
@@ -62,7 +62,7 @@ fn property_with_data_descriptor() {
 #[should_panic(expected = "readonly")]
 fn property_with_data_descriptor_readonly() {
     test_with(|ctx| {
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.prop("key", Property::from("str")).unwrap();
         obj.set("key", "text").catch(&ctx).map_err(|error| panic!("{}", error)).unwrap();
     });
@@ -81,7 +81,7 @@ fn property_with_data_descriptor_writable() {
 #[should_panic(expected = "readonly")]
 fn property_with_data_descriptor_not_configurable() {
     test_with(|ctx| {
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.prop("key", Property::from("str")).unwrap();
         obj.prop("key", Property::from(39)).catch(&ctx).map_err(|error| panic!("{}", error)).unwrap();
     });
@@ -123,7 +123,7 @@ fn property_with_data_descriptor_enumerable() {
 #[test]
 fn property_with_getter_only() {
     test_with(|ctx| {
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.prop("key", Accessor::from(|| "str")).unwrap();
 
         let s: StdString = obj.get("key").unwrap();

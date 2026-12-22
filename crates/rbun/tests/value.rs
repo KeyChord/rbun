@@ -284,7 +284,7 @@ fn string_from_javascript() {
 #[test]
 fn string_to_javascript() {
     test_with(|ctx| {
-        let string = JsString::from_str(ctx.clone(), "foo").unwrap();
+        let string = JsString::from_str(ctx, "foo").unwrap();
         let func: Function = ctx.eval("x =>  x + 'bar'").unwrap();
         let text: StdString = (string,).apply(&func).unwrap();
         assert_eq!(text, "foobar".to_string());
@@ -314,9 +314,9 @@ fn big_int() {
         assert_eq!(val.type_of(), Type::BigInt);
         let val: Value = ctx.eval(r#"999999999999999999999n"#).unwrap();
         assert_eq!(val.type_of(), Type::BigInt);
-        let val = Value::new_big_int(ctx.clone(), 1245);
+        let val = Value::new_big_int(ctx, 1245).unwrap();
         assert_eq!(val.type_of(), Type::BigInt);
-        let val = Value::new_big_int(ctx, 9999999999999999);
+        let val = Value::new_big_int(ctx, 9999999999999999).unwrap();
         assert_eq!(val.type_of(), Type::BigInt);
     });
 }
@@ -334,7 +334,7 @@ fn bigint_from_javascript() {
 #[test]
 fn bigint_to_javascript() {
     test_with(|ctx| {
-        let bigint = BigInt::from_i64(ctx.clone(), i64::MAX).unwrap();
+        let bigint = BigInt::from_i64(ctx, i64::MAX).unwrap();
         let func: Function = ctx
             .eval(format!(
                 "x => {{
@@ -460,13 +460,214 @@ fn predefined_atoms() {
             PredefinedAtom::Empty,
         ];
         for predef in ALL_PREDEFS {
-            let atom = Atom::from_predefined(ctx.clone(), *predef);
+            let atom = Atom::from_predefined(ctx, *predef).unwrap();
             assert_eq!(atom.to_string().unwrap(), predef.as_str());
             let atom2 = (*predef).into_atom(&ctx).unwrap();
             assert_eq!(atom2.to_string().unwrap(), predef.as_str());
         }
-        let obj = Object::new(ctx.clone()).unwrap();
+        let obj = Object::new(ctx).unwrap();
         obj.set(PredefinedAtom::Length, 3).unwrap();
         assert_eq!(obj.get::<_, i32>("length").unwrap(), 3);
+    })
+}
+
+// ─── rbun's own ───
+
+fn eval_error(ctx: &rbun::Ctx, source: &str) -> StdString {
+    ctx.eval::<Value, _>(source).catch(ctx).unwrap_err().to_string()
+}
+
+#[test]
+fn an_empty_script_is_undefined() {
+    test_with(|ctx| {
+        assert!(ctx.eval::<Value, _>("").unwrap().is_undefined());
+        assert!(ctx.eval::<Value, _>("// nothing").unwrap().is_undefined());
+        // Strict mode does not move the lines in a stack trace.
+        let error = ctx.eval_with_source_url::<Value, _>("\n\nthrow new Error('here')", "lines.js").catch(&ctx).unwrap_err();
+        assert!(error.to_string().contains("lines.js:3"), "{error}");
+        assert!(eval_error(&ctx, "let +").contains("SyntaxError"));
+    })
+}
+
+#[test]
+fn integers_do_not_wrap_or_saturate() {
+    test_with(|ctx| {
+        // Numbers in, exactly or not at all.
+        assert_eq!(ctx.eval::<u8, _>("255").unwrap(), 255);
+        assert_eq!(ctx.eval::<i32, _>("-2147483648").unwrap(), i32::MIN);
+        assert_eq!(ctx.eval::<i64, _>("2 ** 53").unwrap(), 1 << 53);
+        for source in ["256", "-1", "1.5", "NaN", "Infinity", "'1'", "1n << 64n"] {
+            assert!(ctx.eval::<u8, _>(source).is_err(), "{source}");
+        }
+        assert!(ctx.eval::<u64, _>("-1").is_err());
+        assert!(ctx.eval::<i64, _>("1e300").is_err());
+        assert!(ctx.eval::<i64, _>("2n ** 64n").is_err());
+        assert_eq!(ctx.eval::<u64, _>("2n ** 64n - 1n").unwrap(), u64::MAX);
+        assert_eq!(ctx.eval::<i64, _>("-(2n ** 63n)").unwrap(), i64::MIN);
+        // And out.
+        let globals = ctx.globals();
+        globals.set("int_out", u64::MAX).unwrap();
+        assert!(ctx.eval::<bool, _>("int_out === 2n ** 64n - 1n").unwrap());
+        globals.set("int_out", i64::MIN).unwrap();
+        assert!(ctx.eval::<bool, _>("int_out === -(2n ** 63n)").unwrap());
+        globals.set("int_out", (1_i64 << 53) - 1).unwrap();
+        assert!(ctx.eval::<bool, _>("int_out === Number.MAX_SAFE_INTEGER").unwrap());
+        globals.set("int_out", u32::MAX).unwrap();
+        assert!(ctx.eval::<bool, _>("int_out === 2 ** 32 - 1").unwrap());
+        assert!(ctx.eval::<Value, _>("-0").unwrap().as_number().unwrap().is_sign_negative());
+    })
+}
+
+#[test]
+fn strings_keep_every_character() {
+    test_with(|ctx| {
+        let echo: Function = ctx.eval("(text) => text").unwrap();
+        for text in ["", "ascii", "caf\u{e9} \u{ff}", "\u{100}", "日本語", "👩‍👩‍👧", "nul \0 inside", &"é".repeat(5000), &"語a".repeat(5000)] {
+            assert_eq!(echo.call::<_, StdString>((text,)).unwrap(), text);
+            assert_eq!(JsString::from_str(ctx, text).unwrap().to_string().unwrap(), text);
+        }
+        assert_eq!(ctx.eval::<i32, _>("'👩‍👩‍👧'.length").unwrap(), 8);
+        // Half a character has no UTF-8.
+        assert_eq!(ctx.eval::<StdString, _>("'a\\ud83d'").unwrap(), "a\u{fffd}");
+        // A string that JavaScriptCore still has in pieces.
+        assert_eq!(ctx.eval::<StdString, _>("let rope = ''; for (let i = 0; i < 100; i++) rope += i % 10; rope").unwrap().len(), 100);
+    })
+}
+
+/// What the script throws while a value is converted is an error with that message.
+#[test]
+fn exceptions_during_conversions() {
+    test_with(|ctx| {
+        let bad = "({ toString() { throw new RangeError('no text') }, get key() { throw new RangeError('no key') } })";
+        let object: Object = ctx.eval(bad).unwrap();
+        let message = |error: rbun::Error| rbun::format_error(&ctx, error);
+        assert!(message(Coerced::<StdString>::from_js(&ctx, object.clone().into_value()).unwrap_err()).contains("no text"));
+        assert!(message(object.get::<_, Value>("key").unwrap_err()).contains("no key"));
+        assert!(message(object.props::<StdString, Value>().collect::<rbun::Result<Vec<_>>>().unwrap_err()).contains("no key"));
+        // Neither of these can fail, and nothing stays pending.
+        let _ = object.as_value().to_string_lossy();
+        let _ = format!("{object:?}");
+        let symbol = Symbol::new(ctx, "description").unwrap();
+        assert!(format!("{symbol:?}").contains("description"));
+        assert_eq!(ctx.eval::<i32, _>("1").unwrap(), 1);
+    })
+}
+
+/// Naming a type runs no script. A proxy would notice.
+#[test]
+fn types_are_found_without_script() {
+    test_with(|ctx| {
+        let proxy: Value = ctx.eval("new Proxy({}, { get() { throw new Error('touched') }, getPrototypeOf() { throw new Error('touched') } })").unwrap();
+        assert_eq!(proxy.type_of(), Type::Object);
+        assert!(proxy.get::<i32>().is_err());
+        for (source, expected) in [
+            ("undefined", Type::Undefined), ("null", Type::Null), ("true", Type::Bool), ("1", Type::Int), ("1.5", Type::Float), ("'a'", Type::String),
+            ("Symbol()", Type::Symbol), ("1n", Type::BigInt), ("[]", Type::Array), ("() => 1", Type::Function), ("class A {}; A", Type::Constructor),
+            ("new Error()", Type::Exception), ("Promise.resolve()", Type::Promise), ("({})", Type::Object),
+        ] {
+            assert_eq!(ctx.eval::<Value, _>(source).unwrap().type_of(), expected, "{source}");
+        }
+    })
+}
+
+#[test]
+fn keys_that_are_numbers_or_symbols() {
+    test_with(|ctx| {
+        let object = Object::new(ctx).unwrap();
+        object.set(0, "zero").unwrap();
+        object.set(-1, "negative").unwrap();
+        object.set(u32::MAX, "large").unwrap();
+        object.set(PredefinedAtom::SymbolToStringTag, "Tagged").unwrap();
+        ctx.globals().set("keys_object", object.clone()).unwrap();
+        assert_eq!(ctx.eval::<StdString, _>("String(keys_object) + keys_object[0] + keys_object['-1'] + keys_object[4294967295]").unwrap(), "[object Tagged]zeronegativelarge");
+        assert_eq!(object.keys::<i64>().collect::<rbun::Result<Vec<_>>>().unwrap(), [0, -1, i64::from(u32::MAX)]);
+        let symbols = object.own_keys::<Atom>(rbun::object::Filter::new().symbol()).collect::<rbun::Result<Vec<_>>>().unwrap();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(object.get::<_, StdString>(symbols[0].clone()).unwrap(), "Tagged");
+        let map: std::collections::HashMap<u8, StdString> = ctx.eval("({ 1: 'a', 2: 'b' })").unwrap();
+        assert_eq!(map[&2], "b");
+        assert!(ctx.eval::<std::collections::HashMap<u8, StdString>, _>("({ 256: 'a' })").is_err());
+    })
+}
+
+/// A write that script would see as an error in strict mode is one here too.
+#[test]
+fn failed_writes_are_errors() {
+    test_with(|ctx| {
+        let frozen: Object = ctx.eval("Object.freeze({ a: 1 })").unwrap();
+        assert!(frozen.set("a", 2).is_err());
+        assert!(frozen.set("b", 2).is_err());
+        assert!(frozen.remove("a").is_err());
+        assert_eq!(frozen.get::<_, i32>("a").unwrap(), 1);
+        frozen.remove("b").unwrap();
+    })
+}
+
+#[test]
+fn prototypes() {
+    test_with(|ctx| {
+        let base: Object = ctx.eval("({ inherited: 1 })").unwrap();
+        let object = Object::new(ctx).unwrap();
+        object.set_prototype(Some(&base)).unwrap();
+        assert_eq!(object.get::<_, i32>("inherited").unwrap(), 1);
+        assert!(object.contains_key("inherited").unwrap());
+        assert!(object.prototype().unwrap().is_some());
+        object.set_prototype(None).unwrap();
+        assert!(object.prototype().unwrap().is_none());
+        assert!(base.set_prototype(Some(&base)).is_err());
+    })
+}
+
+#[test]
+fn json() {
+    test_with(|ctx| {
+        let error = rbun::format_error(&ctx, ctx.json_parse("{ \"a\": ").unwrap_err());
+        assert!(error.contains("SyntaxError") && error.contains("JSON"), "{error}");
+        let value = ctx.json_parse(r#"{"a":[1,"é語",null],"__proto__":1}"#).unwrap();
+        let text = |text: Option<JsString>| text.unwrap().to_string().unwrap();
+        assert_eq!(text(ctx.json_stringify(value.clone()).unwrap()), r#"{"a":[1,"é語",null],"__proto__":1}"#);
+        assert_eq!(text(ctx.json_stringify_replacer(value.clone(), vec!["a"]).unwrap()), r#"{"a":[1,"é語",null]}"#);
+        assert_eq!(text(ctx.json_stringify_replacer_space(vec![1], Null, 2).unwrap()), "[\n  1\n]");
+        assert!(ctx.json_stringify(Undefined).unwrap().is_none());
+        assert!(eval_error(&ctx, "JSON.stringify(1n)").contains("TypeError"));
+        assert!(ctx.json_stringify(1_u64 << 60).is_err());
+
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Data { name: StdString, list: Vec<i64>, nothing: Option<bool> }
+        let data = Data { name: "日本 \"quoted\"".into(), list: vec![1, -2], nothing: None };
+        let value = rbun::serde::to_value(ctx, &data).unwrap();
+        assert_eq!(rbun::serde::from_value::<Data>(value).unwrap(), data);
+        assert_eq!(rbun::serde::from_value::<Option<i32>>(Value::new_undefined(ctx)).unwrap(), None);
+        let missing = rbun::serde::from_value::<Data>(ctx.eval("({ name: 1 })").unwrap()).unwrap_err();
+        assert!(missing.to_string().contains("expected a string"), "{missing}");
+    })
+}
+
+/// Values that Rust drops are released, also when the drop is not in order.
+#[test]
+fn handles_are_reused() {
+    common::js_thread(|| {
+        let rt = Runtime::new().unwrap();
+        rt.with(|ctx| {
+            let round = || {
+                let kept: Vec<Object> = (0..1000).map(|i| ctx.eval(format!("({{ i: {i} }})")).unwrap()).collect();
+                let copies: Vec<Object> = kept.iter().step_by(3).cloned().collect();
+                for (i, object) in kept.into_iter().enumerate() {
+                    if i % 2 == 0 {
+                        drop(object);
+                    }
+                }
+                ctx.run_gc();
+                for (i, object) in copies.iter().enumerate() {
+                    assert_eq!(object.get::<_, usize>("i").unwrap(), i * 3);
+                }
+            };
+            round();
+            let before = rt.handle_count();
+            for _ in 0..5 {
+                round();
+            }
+            assert_eq!(rt.handle_count(), before);
+        })
     })
 }

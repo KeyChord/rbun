@@ -84,7 +84,6 @@ fn main() -> anyhow::Result<()> {
     let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     tokio.block_on(async {
         let rt = AsyncRuntime::new()?;
-        rt.set_max_stack_size(1024 * 1024).await;
         let mut sources = HashMap::new();
         sources.insert(
             "@test/pkg/js/a.js".to_string(),
@@ -108,7 +107,7 @@ fn main() -> anyhow::Result<()> {
             println!("globals: {v}");
 
             let globals = ctx.globals();
-            let f = Function::new(ctx.clone(), |cx: Ctx<'_>, this: This<Value<'_>>, first: String, rest: Rest<i32>| -> rbun::Result<String> {
+            let f = Function::new(ctx, |cx: Ctx<'_>, this: This<Value<'_>>, first: String, rest: Rest<i32>| -> rbun::Result<String> {
                 let tag = cx.userdata::<AppUserData>().map(|u| u.tag).unwrap_or("?");
                 Ok(format!("{tag}:{}:{first}:{:?}", this.0.type_name(), rest.0))
             })?
@@ -147,7 +146,7 @@ fn main() -> anyhow::Result<()> {
             let err = ctx.eval::<Value, _>("throw 42").unwrap_err();
             println!("thrown value: {}", rbun::format_error(&ctx, err));
 
-            let v = rbun::serde::to_value(ctx.clone(), serde_json::json!({"a": [1, 2, {"b": "c"}]}))?;
+            let v = rbun::serde::to_value(ctx, serde_json::json!({"a": [1, 2, {"b": "c"}]}))?;
             let json = ctx.json_stringify(&v)?.map(|s| s.to_string()).transpose()?;
             println!("serde: {json:?}");
 
@@ -155,7 +154,7 @@ fn main() -> anyhow::Result<()> {
             let platform: Function = os.get("platform")?;
             println!("node:os platform: {}", platform.call::<_, String>(())?);
 
-            let (_m, promise) = Module::declare(ctx.clone(), "mem/hello.ts", "export const hello: string = 'hi from ts'; globalThis.__hello = hello;")?.eval()?;
+            let (_m, promise) = Module::declare(ctx, "mem/hello.ts", "export const hello: string = 'hi from ts'; globalThis.__hello = hello;")?.eval()?;
             promise.into_future::<()>().await?;
             let hello: String = ctx.eval("__hello")?;
             println!("declared module: {hello}");

@@ -1,0 +1,20 @@
+#include "root.h"
+
+#if OS(DARWIN) && USE(BUN_MIMALLOC) && !ASAN_ENABLED
+
+#define BUN_WHOLE_PROCESS __attribute__((used, visibility("default")))
+// Not inlined, so that the return address is the caller's.
+#define BUN_OPERATOR_NEW BUN_WHOLE_PROCESS NEVER_INLINE void*
+#define BUN_CALLED_FROM_EXECUTABLE isInExecutable(__builtin_return_address(0))
+
+BUN_OPERATOR_NEW operator new(size_t size)
+{
+    if (BUN_CALLED_FROM_EXECUTABLE) [[likely]]
+        return mi_new(size);
+    void* block = malloc_zone_malloc(malloc_default_zone(), size);
+    return block ? block : mi_new(size);
+}
+
+#undef BUN_CALLED_FROM_EXECUTABLE
+
+#endif

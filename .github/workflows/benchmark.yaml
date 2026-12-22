@@ -1,0 +1,86 @@
+name: benchmark
+
+# Runs `crates/rbun/benches/compare.rs` against the published `libbun_embed.dylib`:
+# rquickjs and this version of rbun, and optionally an earlier version. Runners
+# differ, so everything that is compared runs in one job, and the versions take turns.
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Commit or tag of an earlier version to compare with
+        type: string
+        default: ""
+      rounds:
+        description: How often each version runs
+        type: number
+        default: 3
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      BASELINE: ${{ inputs.baseline }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build the benchmarks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          prepare() { # version, checkout
+            local out="$RUNNER_TEMP/bench/$1" sha tag asset
+            mkdir -p "$out"
+            sha="$(git -C "$2" ls-tree HEAD packages/com/github/oven-sh/bun/src | awk '{print $3}')"
+            tag="bun-embed-${sha:0:12}" asset="libbun_embed-aarch64-apple-darwin.dylib"
+            gh release download "$tag" --dir "$out" --pattern "$asset" --pattern "$asset.sha256"
+            (cd "$out" && shasum -a 256 -c "$asset.sha256" && mv "$asset" libbun_embed.dylib)
+            # Both versions run the same benchmarks: those of this checkout.
+            [ "$2" = . ] || cp crates/rbun/benches/compare.rs "$2/crates/rbun/benches/compare.rs"
+            (cd "$2" && RBUN_BUN_LIB_DIR="$out" cargo bench -p rbun --bench compare --no-run --message-format=json) > "$out/build.json"
+            cp "$(jq -r 'select(.executable != null and .target.name == "compare").executable' "$out/build.json")" "$out/compare"
+          }
+          prepare current .
+          if [ -n "$BASELINE" ]; then
+            git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE"
+            prepare baseline "$RUNNER_TEMP/baseline"
+          fi
+
+      - name: Run them in turns
+        run: |
+          set -euo pipefail
+          versions=(current); [ -z "$BASELINE" ] || versions=(baseline current)
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          uptime
+          for round in $(seq 1 "$ROUNDS"); do
+            for version in "${versions[@]}"; do
+              echo "::group::$version, round $round"
+              CRITERION_HOME="$RUNNER_TEMP/criterion/$version-$round" DYLD_LIBRARY_PATH="$RUNNER_TEMP/bench/$version" \
+                "$RUNNER_TEMP/bench/$version/compare" --bench --noplot
+              echo "::endgroup::"
+            done
+          done
+          uptime
+
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          {
+            echo "$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, macOS $(sw_vers -productVersion), $ROUNDS rounds"
+            echo
+            bun run _summarize-benchmarks "$RUNNER_TEMP/criterion"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

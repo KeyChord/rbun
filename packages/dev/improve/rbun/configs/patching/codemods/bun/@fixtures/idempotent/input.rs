@@ -1,26 +1,13 @@
-/// Cheap pre-filter before calling into a plugin: has a file extension or a `namespace:`.
-fn could_be_plugin(specifier: &[u8]) -> bool {
-    if let Some(last_dot) = bun_core::strings::last_index_of_char(specifier, b'.') {
-        let ext = &specifier[last_dot + 1..];
-        // '.' followed by either a letter or a non-ascii character
-        // maybe there are non-ascii file extensions?
-        // we mostly want to cheaply rule out "../" and ".." and "./"
-        if !ext.is_empty()
-            && (ext[0].is_ascii_lowercase() || ext[0].is_ascii_uppercase() || ext[0] > 127)
-        {
-            return true;
-        }
-    }
-    // [rbun patch] upstream only forwards `ns:` specifiers here, so a bare
-    // name such as `chord` never reaches a runtime `onResolve` hook.
-    // Embedders using rbun's `Resolver` (modelled on rquickjs, whose
-    // resolvers see every specifier) need bare names too, so forward
-    // everything that is neither absolute nor relative. The hook still
-    // returns `undefined` for names it does not own, falling through to
-    // bun's regular resolution.
-    !bun_paths::is_absolute(specifier)
-        && !(specifier.starts_with(b"./")
-            || specifier.starts_with(b"../")
-            || specifier == b"."
-            || specifier == b"..")
-}
+//! The `bun_runtime` crate root (trimmed fixture).
+#[path = "api.rs"]
+pub(crate) mod api;
+pub(crate) mod dispatch;
+// [rbun patch] the `bun_embed_*` C ABI rbun links against (process init, VM
+// creation, event-loop ticking, promise helpers). Source lives in
+// rbun/packages/dev/improve/rbun/configs/patching/codemods/bun/files/src/runtime/embed.rs.
+pub(crate) mod embed;
+pub(crate) mod hw_exports;
+pub(crate) mod ipc;
+pub(crate) mod timer;
+
+pub(crate) mod generated_classes; // include!()s ${BUN_CODEGEN_DIR}/generated_classes.rs

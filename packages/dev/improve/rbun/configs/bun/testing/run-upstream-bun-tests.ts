@@ -15,9 +15,8 @@ const source = join(repo, "packages/com/github/oven-sh/bun/src");
 const config = await Bun.file(join(repo, "compat/upstream-suites.json")).json();
 const checkout = resolve(process.env.RBUN_UPSTREAM_BUN_DIR ?? source);
 const testRoot = join(checkout, "test");
-const reference = resolve(
-  process.env.RBUN_REFERENCE_BUN ?? join(repo, "packages/com/github/oven-sh/bun/dist/build/release/bun"),
-);
+// The release that the submodule is pinned to; `runSuite` checks that it is.
+const reference = resolve(process.env.RBUN_REFERENCE_BUN ?? process.execPath);
 const candidate = resolve(process.env.RBUN_TEST_HOST ?? join(repo, "target/debug/rbun-test-host"));
 
 type Classification = "in-process" | "runtime-subprocess" | "cli" | "mixed";
@@ -179,6 +178,24 @@ function sameSummary(a: Summary, b: Summary): boolean {
   return (Object.keys(a) as (keyof Summary)[]).every(key => a[key] === b[key]);
 }
 
+/**
+ * What is wrong with the run of a file of which some tests need Bun's own CLI, or
+ * the `bunfig.toml` that only the CLI reads (`needsBunCli` in the
+ * configuration): those have to fail, and no others.
+ */
+function cliDeviation(names: string[], observation: Observation, expected: Summary, actual: Summary): string | null {
+  const failed = [...observation.stderr.matchAll(/^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)].map(match => match[1]);
+  const matches = (test: string, name: string) => test === name || (name.endsWith("*") && test.startsWith(name.slice(0, -1)));
+  const unexpected = failed.filter(test => !names.some(name => matches(test, name)));
+  if (unexpected.length) return `failed, but needs no CLI: ${unexpected.join("; ")}`;
+  const stale = names.filter(name => !failed.some(test => matches(test, name)));
+  if (stale.length) return `listed in needsBunCli, but did not fail: ${stale.join("; ")}`;
+  if (failed.length !== actual.fail) return `${actual.fail} tests failed, but ${failed.length} were reported`;
+  const rest: (keyof Summary)[] = ["skip", "todo", "files", "unhandledErrors"];
+  const same = expected.pass === actual.pass + actual.fail && rest.every(key => expected[key] === actual[key]);
+  return same ? null : "the other tests are not the same ones";
+}
+
 export function suiteDescriptions(): Record<string, string> {
   const suites = config.suites as Record<string, { description: string }>;
   return Object.fromEntries(Object.entries(suites).map(([name, suite]) => [name, suite.description]));
@@ -223,7 +240,10 @@ export async function runSuite(name: string, filter?: string): Promise<void> {
   runCommand(["cargo", "build", "--bin", "rbun-test-host"]);
   const revisionOutput = runCommand([reference, "--revision"], repo, true);
   if (!revisionOutput.includes(revision.slice(0, 9))) {
-    throw new Error(`reference revision mismatch: ${revisionOutput.trim()}`);
+    throw new Error(
+      `${reference} is Bun ${revisionOutput.trim()}, not the release of the pinned commit ${revision}: ` +
+        "install that, or set RBUN_REFERENCE_BUN to it",
+    );
   }
 
   let files = await selectSuite(name);
@@ -238,23 +258,33 @@ export async function runSuite(name: string, filter?: string): Promise<void> {
     const candidateObservation = await observe([candidate, "--rbun-test-file", file], timeoutMs);
     const expected = referenceSummary(referenceObservation);
     const actual = candidateSummary(candidateObservation);
-    const okay =
+    const needsCli = (config.needsBunCli as Record<string, string[]>)[file] ?? [];
+    let deviation: string | null = null;
+    if (
       !referenceObservation.timedOut &&
       !candidateObservation.timedOut &&
       referenceObservation.status === 0 &&
-      candidateObservation.status === 0 &&
       expected !== null &&
-      actual !== null &&
-      sameSummary(expected, actual);
-    if (okay) {
-      console.log(`PASS ${file} (${actual.pass} tests, ${actual.expectations} expects)`);
-      continue;
+      actual !== null
+    ) {
+      if (needsCli.length) {
+        deviation = cliDeviation(needsCli, candidateObservation, expected, actual);
+      } else if (candidateObservation.status !== 0 || !sameSummary(expected, actual)) {
+        deviation = "the results differ";
+      }
+      if (deviation === null) {
+        const without = needsCli.length ? `, without ${actual.fail} that need the Bun CLI` : "";
+        console.log(`PASS ${file} (${actual.pass} tests, ${actual.expectations} expects${without})`);
+        continue;
+      }
     }
     failures.push(
       [
-        file,
+        deviation ? `${file}: ${deviation}` : file,
         `reference: status=${referenceObservation.status} timeout=${referenceObservation.timedOut} summary=${JSON.stringify(expected)}`,
         `candidate: status=${candidateObservation.status} timeout=${candidateObservation.timedOut} summary=${JSON.stringify(actual)}`,
+        // A failure of the reference says nothing about rbun, but its output says why.
+        ...(referenceObservation.status === 0 ? [] : [`reference stderr:\n${referenceObservation.stderr.slice(-4000)}`]),
         `candidate stderr:\n${candidateObservation.stderr.slice(-4000)}`,
       ].join("\n"),
     );
