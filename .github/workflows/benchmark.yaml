@@ -12,9 +12,9 @@ on:
         type: string
         default: ""
       rounds:
-        description: How often each version runs
+        description: How often each version runs. An even number lets each go first equally often.
         type: number
-        default: 3
+        default: 4
 
 permissions:
   contents: read
@@ -71,8 +71,17 @@ jobs:
           versions=(current); [ -z "$BASELINE" ] || versions=(baseline current)
           sysctl -n machdep.cpu.brand_string hw.ncpu
           uptime
+          # A runner is busy with itself in its first minutes, which slows down whatever
+          # runs first.
+          for _ in $(seq 1 120); do
+            [ "$(sysctl -n vm.loadavg | awk '{ print int($2) }')" -ge 2 ] || break
+            sleep 5
+          done
           for round in $(seq 1 "$ROUNDS"); do
-            for version in "${versions[@]}"; do
+            order=("${versions[@]}")
+            if [ $((round % 2)) = 0 ] && [ -n "$BASELINE" ]; then order=(current baseline); fi
+            for version in "${order[@]}"; do
+              uptime
               echo "::group::$version, round $round"
               CRITERION_HOME="$RUNNER_TEMP/criterion/$version-$round" DYLD_LIBRARY_PATH="$RUNNER_TEMP/bench/$version" \
                 "$RUNNER_TEMP/bench/$version/compare" --bench --noplot
