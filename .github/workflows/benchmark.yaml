@@ -49,9 +49,14 @@ jobs:
             tag="bun-embed-${sha:0:12}" asset="libbun_embed-aarch64-apple-darwin.dylib"
             gh release download "$tag" --dir "$out" --pattern "$asset" --pattern "$asset.sha256"
             (cd "$out" && shasum -a 256 -c "$asset.sha256" && mv "$asset" libbun_embed.dylib)
-            # Both versions run the same benchmarks: those of this checkout.
-            [ "$2" = . ] || cp crates/rbun/benches/compare.rs "$2/crates/rbun/benches/compare.rs"
-            (cd "$2" && RBUN_BUN_LIB_DIR="$out" cargo bench -p rbun --bench compare --no-run --message-format=json) > "$out/build.json"
+            # Both versions run the same benchmarks: those of this checkout. They use
+            # rquickjs's macros, which rbun's own manifest enables only since 0.3.0.
+            if [ "$2" != . ]; then
+              cp crates/rbun/benches/compare.rs "$2/crates/rbun/benches/compare.rs"
+              (cd "$2" && cargo add --quiet --package rbun --dev rquickjs --features macro)
+            fi
+            (cd "$2" && RBUN_BUN_LIB_DIR="$out" cargo bench -p rbun --bench compare --no-run \
+              --message-format=json-render-diagnostics) > "$out/build.json"
             cp "$(jq -r 'select(.executable != null and .target.name == "compare").executable' "$out/build.json")" "$out/compare"
           }
           prepare current .

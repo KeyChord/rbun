@@ -161,7 +161,8 @@ jobs:
 
       - name: Build libbun_embed
         if: steps.existing.outputs.skip != 'true'
-        timeout-minutes: 120
+        # Bun 1.5.0 took 109 minutes on the arm64 runner, which has the least memory.
+        timeout-minutes: 240
         run: |
           set -euo pipefail
           bun packages/dev/improve/rbun/configs/bun/build/_build-bun.ts --osx-deployment-target=13.0
