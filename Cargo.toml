@@ -6,3 +6,10 @@ resolver = "2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/KeyChord/rbun"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = 0
