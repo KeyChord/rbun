@@ -41,7 +41,7 @@ rbun is the JavaScript runtime embedded in
 
 ```toml
 [dependencies]
-rbun = "0.3.0"
+rbun = "0.3.1"
 ```
 
 Two features are on by default. `macro` provides `#[rbun::class]`,
@@ -61,7 +61,7 @@ that is unset, from the checkout's
 the build fails and prints the commands that download it, which are these:
 
 ```sh
-sha="9749a871ac9f4fec0bc51eea60116890314e5e37" # rbun 0.3.0 / Bun 1.5.0
+sha="9749a871ac9f4fec0bc51eea60116890314e5e37" # rbun 0.3.1 / Bun 1.5.0
 dir="$HOME/.cache/rbun/bun-embed-${sha:0:12}"
 mkdir -p "$dir"
 curl -fL -o "$dir/libbun_embed.dylib" \
@@ -77,7 +77,7 @@ You can also install the prebuilt library through the
 [`@keychord/rbun`](https://www.npmjs.com/package/@keychord/rbun) npm package:
 
 ```sh
-npm install @keychord/rbun@0.3.0
+npm install @keychord/rbun@0.3.1
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 ```
 
@@ -206,7 +206,7 @@ one), `crates/rbun-macros/Cargo.toml`, `npm/rbun/package.json` and the READMEs, 
 `cargo check` to update `Cargo.lock`, and push that to `main` with a tag:
 
 ```sh
-git tag v0.3.0 && git push origin main v0.3.0
+git tag v0.4.0 && git push origin main v0.4.0
 ```
 
 The [`publish`](.github/workflows/publish.yaml) workflow then runs all tests, publishes

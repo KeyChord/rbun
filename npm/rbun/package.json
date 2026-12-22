@@ -1,6 +1,6 @@
 {
   "name": "@keychord/rbun",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Prebuilt Bun 1.5.0 embedding library for rbun on Apple Silicon macOS",
   "license": "MIT",
   "repository": {

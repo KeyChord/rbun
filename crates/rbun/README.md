@@ -5,7 +5,7 @@ The pinned engine is **Bun 1.5.0** (`9749a871ac9f4fec0bc51eea60116890314e5e37`).
 
 ```toml
 [dependencies]
-rbun = "0.3.0"
+rbun = "0.3.1"
 ```
 
 rbun requires `libbun_embed.dylib` at build time and runtime. Prebuilt libraries
