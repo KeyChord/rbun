@@ -307,9 +307,17 @@ impl<'js> Ctx<'js> {
         self.resume_panic();
     }
 
+    /// Whether an error that nothing handled has ended the program, whatever is left to
+    /// do. That is for a runtime with an [`entrypoint`](crate::RuntimeOptions::entrypoint).
+    fn is_program_over(&self) -> bool {
+        // SAFETY: the runtime's VM, on its thread.
+        unsafe { ffi::bun_embed_vm_is_exiting(self.inner.vm) }
+    }
+
     /// `waiting` is what waits for the answer; see [`Executor::has_tasks`].
     pub(crate) fn has_pending_jobs(&self, waiting: Waiting) -> bool {
-        !self.inner.deferred.borrow().is_empty() || self.inner.executor.has_tasks(waiting) || self.is_event_loop_alive()
+        let has_jobs = !self.inner.deferred.borrow().is_empty() || self.inner.executor.has_tasks(waiting) || self.is_event_loop_alive();
+        has_jobs && !self.is_program_over()
     }
 
     /// Whether anything is left that could settle a promise. Unlike
@@ -348,10 +356,13 @@ impl<'js> Ctx<'js> {
     /// A future that only waits for a promise, and that directly, stays behind if
     /// nothing is left that could settle it.
     ///
+    /// With an [`entrypoint`](crate::RuntimeOptions::entrypoint), an error that nothing
+    /// handles ends the program, and with it this, even if a timer is still running.
+    ///
     /// Futures that wait for tokio's timers or sockets need tokio to run on other
     /// threads, or [`AsyncRuntime::idle`](crate::AsyncRuntime::idle).
     pub fn run_until_idle(&self) {
-        self.run_until(|| false, || self.has_pending_jobs(Waiting::Thread));
+        self.run_until(|| self.is_program_over(), || self.has_pending_jobs(Waiting::Thread));
     }
 
     /// Run the event loop, and block the thread while there is nothing to do, until

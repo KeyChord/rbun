@@ -82,6 +82,8 @@ fn child_program() {
 fn a_host_future_goes_on_after_the_error_that_ends_the_program() {
     let output = run_child("child_program_with_an_error");
     assert!(String::from_utf8_lossy(&output.stdout).contains("program: the host went on"), "{output:?}");
+    // Although the interval still runs.
+    assert!(String::from_utf8_lossy(&output.stdout).contains("program: idle"), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("not handled"), "{output:?}");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
@@ -95,7 +97,6 @@ fn child_program_with_an_error() {
         let waited = tokio.block_on(async {
             let ctx = rbun::AsyncContext::full(&rbun::AsyncRuntime::new().unwrap()).await.unwrap();
             let waited = rbun::async_with!(ctx => |ctx| {
-                // The interval would keep the program going, had it not ended.
                 ctx.eval::<(), _>("setInterval(() => {}, 1000); setTimeout(() => { throw new Error('not handled') }, 1)").unwrap();
                 let timer: rbun::Promise = ctx.eval("new Promise((resolve) => setTimeout(resolve, 50, 'the host went on'))").unwrap();
                 timer.into_future::<String>().await.unwrap()
@@ -103,6 +104,10 @@ fn child_program_with_an_error() {
             tokio::time::timeout(Duration::from_secs(10), waited).await
         });
         println!("program: {}", waited.unwrap_or("the host waited forever".into()));
+        rt.with(|ctx| ctx.run_until_idle());
+        tokio.block_on(async { rbun::AsyncRuntime::new().unwrap().idle().await });
+        assert!(!rt.is_job_pending());
+        println!("program: idle");
         rt.finish_process()
     })
 }

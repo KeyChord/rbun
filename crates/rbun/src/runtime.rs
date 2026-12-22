@@ -305,9 +305,7 @@ impl Runtime {
         let vm = self.inner.vm;
         assert_eq!(self.inner.depth.get(), 0, "finish_process was called inside a function that script called");
         let ctx = Ctx::from_inner(self.inner);
-        // SAFETY: the runtime's VM, on its thread.
-        let is_exiting = || unsafe { ffi::bun_embed_vm_is_exiting(vm) };
-        ctx.run_until(is_exiting, || ctx.has_pending_jobs(Waiting::Thread));
+        ctx.run_until_idle();
         self.inner.executor.finishing.set(true);
         // For what `beforeExit` starts.
         let _bun_drives = self.inner.executor.let_bun_drive(&ctx);
