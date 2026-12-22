@@ -379,6 +379,33 @@ and is not part of the other results. The `benchmark` workflow runs it on GitHub
 and can compare with an earlier version of rbun:
 `gh workflow run benchmark.yaml -f baseline=<commit>`.
 
+Median / 95th percentile of four rounds, in which the versions took turns
+([run](https://github.com/KeyChord/rbun/actions/runs/50979214437), December 2026, a
+GitHub `macos-15` runner: virtual Apple M1 with 3 cores, one-minute load 1.9 before
+and 1.7 after):
+
+| Benchmark | rquickjs 0.11 | rbun 0.2.0 (Bun 1.4.5) | rbun 0.3.0 (Bun 1.5.0) |
+| --- | ---: | ---: | ---: |
+| 1000 calls of a Rust function from JS | 95.2 µs / 109 µs | 104 µs / 156 µs | 37.3 µs / 47.3 µs |
+| 1000 calls of a class's method from JS | 133 µs / 151 µs | 483 µs / 628 µs | 56.0 µs / 68.6 µs |
+| 1000 calls of a JS function from Rust | 42.3 µs / 44.6 µs | 130 µs / 157 µs | 88.8 µs / 102 µs |
+| 2000 properties set and 2000 read from Rust | 144 µs / 166 µs | 845 µs / 921 µs | 170 µs / 196 µs |
+| 200 calls of an async function, each waited for | 152 µs / 158 µs | 65.8 µs / 85.4 µs | 22.4 µs / 25.5 µs |
+| Parse and stringify 0.3 KB of JSON | 14.5 µs / 16.1 µs | 4.16 µs / 4.84 µs | 700 ns / 751 ns |
+| 4 KB of ASCII text to JS and back | 546 ns / 582 ns | 9.22 µs / 9.97 µs | 347 ns / 403 ns |
+| 11 KB of Japanese text to JS and back | 39.3 µs / 49.4 µs | 14.2 µs / 15.3 µs | 13.5 µs / 15.8 µs |
+| Evaluate an expression | 1.65 µs / 1.85 µs | 954 ns / 1.19 µs | 657 ns / 838 ns |
+| Evaluate a module | 6.27 µs / 16.1 µs | 29.7 µs / 51.3 µs | 22.2 µs / 47.0 µs |
+| Script: `fib(22)` | 1.92 ms / 2.15 ms | 457 µs / 568 µs | 412 µs / 670 µs |
+| Script: 5000 objects | 4.01 ms / 4.56 ms | 862 µs / 1.10 ms | 650 µs / 789 µs |
+| Script: sort 20,000 numbers | 10.8 ms / 12.3 ms | 5.05 ms / 5.88 ms | 3.97 ms / 4.20 ms |
+| Script: strings | 793 µs / 917 µs | 397 µs / 464 µs | 339 µs / 387 µs |
+
+rquickjs is ahead where little JavaScript runs per step: calling a small JS function
+from Rust, setting single properties, and evaluating small modules. It also starts far
+sooner: a runtime took it 0.13 ms, while booting Bun's VM took 10 to 145 ms, depending
+on how much of the library was in memory already.
+
 ## Layout
 
 - `crates/rbun/` — library, integration tests, examples, and host binaries
