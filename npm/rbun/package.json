@@ -39,7 +39,7 @@
   "rbun": {
     "bunVersion": "1.5.0",
     "bunRevision": "9749a871ac9f4fec0bc51eea60116890314e5e37",
-    "releaseTag": "bun-embed-9749a871ac9f-abi3",
+    "releaseTag": "bun-embed-9749a871ac9f-abi4",
     "minimumMacOS": "13.0"
   }
 }

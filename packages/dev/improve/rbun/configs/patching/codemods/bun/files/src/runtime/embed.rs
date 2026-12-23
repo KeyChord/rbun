@@ -29,7 +29,7 @@ use crate::cli::test_command::{CommandLineReporter, embed as test_command};
 
 /// Increase it with every incompatible change to a `bun_embed_*` function or
 /// struct, together with `ABI_VERSION` in `crates/rbun/src/ffi.rs`.
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 
 static PROCESS_INIT: Once = Once::new();
 static PROCESS_TEST_MODE: OnceLock<bool> = OnceLock::new();

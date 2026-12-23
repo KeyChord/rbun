@@ -16,7 +16,7 @@ Download the prebuilt library and its checksum:
 ```sh
 mkdir -p .rbun
 cd .rbun
-base=https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi3
+base=https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi4
 curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib"
 curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib.sha256"
 shasum -a 256 -c libbun_embed-aarch64-apple-darwin.dylib.sha256

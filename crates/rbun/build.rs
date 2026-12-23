@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The GitHub release with the library for this version: the Bun commit and the version of
 /// the C ABI. `tests/versions.rs` checks that it is the same everywhere.
-const RELEASE: &str = "bun-embed-9749a871ac9f-abi3";
+const RELEASE: &str = "bun-embed-9749a871ac9f-abi4";
 const LIBRARY: &str = "libbun_embed.dylib";
 
 fn main() {
@@ -20,15 +20,18 @@ fn main() {
         return;
     }
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if target_os != "macos" {
-        panic!("rbun only supports macOS, not {target_os}: Bun's embedding library is not built for other systems.");
-    }
+    // `_build-bun` and `_build-bun --ios` leave the library in these.
+    let build = match target_os.as_str() {
+        "macos" => "release",
+        "ios" => "ios",
+        _ => panic!("rbun only supports macOS and iOS, not {target_os}: Bun's embedding library is not built for other systems."),
+    };
 
     let configured = env::var_os("RBUN_BUN_LIB_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
     let checkout = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let lib_dir = configured
         .clone()
-        .unwrap_or_else(|| checkout.join("packages/com/github/oven-sh/bun/dist/build/release"));
+        .unwrap_or_else(|| checkout.join("packages/com/github/oven-sh/bun/dist/build").join(build));
     let library = lib_dir.join(LIBRARY);
     // Before the check, so that the build runs again once the file is there.
     println!("cargo:rerun-if-changed={}", library.display());
@@ -46,6 +49,15 @@ fn main() {
 fn how_to_get(library: &std::path::Path, configured: bool) -> String {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let from = if configured { "RBUN_BUN_LIB_DIR points to" } else { "RBUN_BUN_LIB_DIR is not set, so it was looked for in" };
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "ios" {
+        return format!(
+            "rbun needs {LIBRARY} for iOS, which is not at {}\n\
+             ({from} that directory).\n\n\
+             There is no prebuilt one. Build it in a checkout of rbun, which takes a while:\n\n\
+             \x20 bun install && bun run _vendor generate && bun run _build-bun --ios\n",
+            library.display()
+        );
+    }
     format!(
         "rbun needs {LIBRARY}, which is not at {}\n\
          ({from} that directory).\n\n\

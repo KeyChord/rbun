@@ -13,7 +13,7 @@ cargo build
 Alternatively, install the same tarball directly from the GitHub release:
 
 ```sh
-npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi3/keychord-rbun-0.4.0.tgz
+npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi4/keychord-rbun-0.4.0.tgz
 ```
 
 Add the Rust `rbun` crate separately from a checkout of the repository. See the

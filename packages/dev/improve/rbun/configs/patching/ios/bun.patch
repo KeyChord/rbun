@@ -1,0 +1,298 @@
+--- a/scripts/build.ts
++++ b/scripts/build.ts
+@@ -445,6 +445,7 @@
+   lto: "boolean",
+   trimmable: "boolean",
+   jit: "boolean",
++  ios: "boolean",
+   relr: "boolean",
+   pgoGenerate: "string",
+   pgoUse: "string",
+--- a/scripts/build/config.ts
++++ b/scripts/build/config.ts
+@@ -145,6 +145,8 @@
+    * the assembler stay as the back end of the ahead-of-time compiler.
+    */
+   jit: boolean;
++  /** [rbun patch] An iPhone or iPad. `darwin` is true as well: what holds for macOS holds here unless it says otherwise. */
++  ios: boolean;
+   /**
+    * Linux with glibc: the relative relocations of the executable are packed (DT_RELR). Smaller, and faster to load.
+    * Only glibc 2.36 and later load such a file, so it is for a build whose users are known.
+@@ -468,6 +470,8 @@
+   lto?: boolean;
+   trimmable?: boolean;
+   jit?: boolean;
++  /** [rbun patch] */
++  ios?: boolean;
+   relr?: boolean;
+   pgoGenerate?: string;
+   pgoUse?: string;
+@@ -1181,7 +1185,7 @@
+ 
+   // TinyCC: off on Android (no upstream bionic support; FFI cc() falls back
+   // to dlopen-only) and FreeBSD (oven-sh/tinycc has no FreeBSD target).
+-  const tinycc = partial.tinycc ?? !(abi === "android" || freebsd);
++  const tinycc = partial.tinycc ?? !(abi === "android" || freebsd || partial.ios === true); // [rbun patch] iOS runs no code made at run time
+ 
+   const valgrind = partial.valgrind ?? false;
+   const hardened = partial.hardened ?? false;
+@@ -1239,12 +1243,16 @@
+     "executeOnlyStart=" + executeOnlyStart + " with hardened=" + hardened + " requires webkit=local",
+     { hint: "The -hardened WebKit prebuilts are compiled without it, the others with it" },
+   );
+-  const jit = partial.jit ?? true;
++  // [rbun patch]
++  const ios = partial.ios ?? false;
++  assert(!ios || (darwin && arm64 && host.os === "darwin"), "ios=true requires os=darwin and arch=arm64, on a Mac");
++  const jit = partial.jit ?? !ios;
++  assert(!ios || !jit, "ios=true requires jit=false: iOS gives an app no memory to write code to");
+   assert(
+     jit || webkit === "local",
+     "jit=false requires webkit=local: there is no prebuilt WebKit without the JIT tiers",
+   );
+-  assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
++  assert(jit || (linux && x64) || (darwin && arm64), "jit=false requires os=linux and arch=x64, or os=darwin and arch=arm64");
+   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
+   assert(
+     !hardened ||
+@@ -1446,6 +1454,11 @@
+       );
+     }
+     if (partial.osxDeploymentTarget !== undefined) osxDeploymentTarget = partial.osxDeploymentTarget;
++    // [rbun patch]
++    if (ios) {
++      osxSysroot = osxInstalledSysroot = execSync("xcrun --sdk iphoneos --show-sdk-path", { encoding: "utf8" }).trim();
++      osxDeploymentTarget = partial.osxDeploymentTarget ?? "17.0";
++    }
+   }
+ 
+   // ─── Cross-compilation (macOS from a non-darwin host) ───
+@@ -1517,6 +1530,7 @@
+     mode: "full",
+     lto,
+     jit,
++    ios,
+     trimmable:
+       (partial.trimmable ?? false) &&
+       release &&
+@@ -1547,7 +1561,7 @@
+     codeGenerationFromStrings: partial.codeGenerationFromStrings ?? true,
+     webAssembly: partial.webAssembly ?? true,
+     shadowRealm: partial.shadowRealm ?? true,
+-    ffi: partial.ffi ?? true,
++    ffi: partial.ffi ?? !ios, // [rbun patch] its calls go through code made at run time
+     unifiedSources: partial.unifiedSources ?? true,
+     archiveDeps: partial.archiveDeps ?? false,
+     timeTrace: partial.timeTrace ?? false,
+--- a/scripts/build/flags.ts
++++ b/scripts/build/flags.ts
+@@ -271,7 +271,7 @@
+     // CMake auto-added these via CMAKE_OSX_DEPLOYMENT_TARGET/CMAKE_OSX_SYSROOT;
+     // we must add explicitly. Without this, clang/ld64 default to the host SDK
+     // version — CI builds get minos=15.0, breaking macOS 13/14 users at launch.
+-    flag: c => [`-mmacosx-version-min=${c.osxDeploymentTarget!}`, "-isysroot", c.osxSysroot!],
++    flag: c => [...appleTarget(c), "-isysroot", c.osxSysroot!],
+     when: c => c.darwin && c.osxDeploymentTarget !== undefined && c.osxSysroot !== undefined,
+     desc: "macOS deployment target + SDK (sets LC_BUILD_VERSION minos)",
+   },
+@@ -1307,7 +1307,7 @@
+     // Must also be passed at link: ld64 reads this to write LC_BUILD_VERSION.minos.
+     // Without it, ld64 defaults to the SDK version (15.0 on CI) → binary refuses
+     // to launch on macOS 13/14. globalFlags doesn't flow to ldflags, so repeat here.
+-    flag: c => [`-mmacosx-version-min=${c.osxDeploymentTarget!}`, "-isysroot", c.osxSysroot!],
++    flag: c => [...appleTarget(c), "-isysroot", c.osxSysroot!],
+     when: c => c.darwin && c.osxDeploymentTarget !== undefined && c.osxSysroot !== undefined,
+     desc: "macOS deployment target at link (sets LC_BUILD_VERSION minos)",
+     toolchain: true,
+@@ -2345,3 +2345,8 @@
+     .filter(o => o.file === key && (!o.when || o.when(cfg)))
+     .flatMap(o => resolveFlagValue(o.extraFlags, cfg));
+ }
++
++/** [rbun patch] The oldest system that the build runs on. */
++function appleTarget(c: Config): string[] {
++  return c.ios ? [`--target=arm64-apple-ios${c.osxDeploymentTarget!}`] : [`-mmacosx-version-min=${c.osxDeploymentTarget!}`];
++}
+--- a/scripts/build/rust.ts
++++ b/scripts/build/rust.ts
+@@ -56,6 +56,7 @@
+  *   - Cross-compiles (Android/FreeBSD) need it anyway
+  */
+ export function rustTarget(cfg: Config): string {
++  if (cfg.ios) return "aarch64-apple-ios"; // [rbun patch]
+   return rustTriple(cfg.os, cfg.arch, cfg.abi);
+ }
+ 
+@@ -634,6 +635,14 @@
+     }
+   }
+ 
++  // [rbun patch]
++  if (cfg.ios) {
++    unitEnv.IPHONEOS_DEPLOYMENT_TARGET = cfg.osxDeploymentTarget!;
++    const sdkFlags = `--target=arm64-apple-ios${cfg.osxDeploymentTarget} -isysroot ${cfg.osxSysroot}`;
++    unitEnv.CFLAGS_aarch64_apple_ios = sdkFlags;
++    unitEnv.CXXFLAGS_aarch64_apple_ios = sdkFlags;
++  }
++
+   // The linker for target units (cargo: `CARGO_TARGET_<TRIPLE>_LINKER`). The `bun_runtime` artifact is a staticlib
+   // (no link step); what actually gets linked are host executables/dylibs in the dep graph (build scripts,
+   // proc-macros) — and on a native build the target *is* the host triple, so this sets their linker too.
+--- a/scripts/build/buildOptionsRs.ts
++++ b/scripts/build/buildOptionsRs.ts
+@@ -68,6 +68,7 @@
+     "pub const ENABLE_TINYCC: bool = !cfg!(any(",
+     `    target_os = "android",`,
+     `    target_os = "freebsd",`,
++    `    target_os = "ios",`, // [rbun patch]
+     "));",
+     "",
+   ];
+--- a/scripts/build/deps/webkit.ts
++++ b/scripts/build/deps/webkit.ts
+@@ -471,7 +471,7 @@
+   ["ENABLE_VIDEO_USES_ELEMENT_FULLSCREEN", 1],
+   ["ENABLE_WEBASSEMBLY", c => on(c.webAssembly)],
+   ["ENABLE_WEBASSEMBLY_BBQJIT", c => on(c.webAssembly && c.jit)],
+-  ["ENABLE_WEBASSEMBLY_OMGJIT", c => on(c.webAssembly)],
++  ["ENABLE_WEBASSEMBLY_OMGJIT", c => on(c.webAssembly && !c.ios)], // [rbun patch] nothing is compiled on iOS, and the AOT half needs BBQ
+   ["ENABLE_WEBDRIVER", 0],
+   ["ENABLE_WEBDRIVER_BIDI", 0],
+   ["ENABLE_WEBDRIVER_KEYBOARD_GRAPHEME_CLUSTERS", 0],
+@@ -1228,7 +1228,8 @@
+         "mach_excServer.c",
+         "-DMACH_EXC_SERVER_TASKIDTOKEN_STATE",
+         "-isysroot",
+-        cfg.osxSysroot,
++        // [rbun patch] The iOS SDK has no mach/mach_exc.defs. The C that comes out is the same.
++        cfg.ios ? spawnSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"], { encoding: "utf8" }).stdout.trim() : cfg.osxSysroot,
+         defs,
+       ],
+       desc: "mig MachExceptions.defs",
+--- a/src/jsc/bindings/NoOrphansTracker.cpp
++++ b/src/jsc/bindings/NoOrphansTracker.cpp
+@@ -31,7 +31,7 @@
+ 
+ #include "root.h"
+ 
+-#if OS(DARWIN)
++#if OS(DARWIN) && !OS(IOS_FAMILY) // [rbun patch] an iOS app has no child processes
+ 
+ #include <libproc.h>
+ #include <signal.h>
+--- a/src/jsc/bindings/BunProcess.cpp
++++ b/src/jsc/bindings/BunProcess.cpp
+@@ -3190,7 +3190,7 @@
+     putDirectNamed(vm, variables, "force_dynamic_crt"_s, JSC::jsNumber(0));
+     putDirectNamed(vm, variables, "napi_build_version"_s, JSC::jsNumber(Napi::DEFAULT_NAPI_VERSION));
+     putDirectNamed(vm, variables, "nasm_version"_s, JSC::jsNumber(2));
+-#elif OS(MACOS)
++#elif OS(DARWIN) // [rbun patch] iOS too
+     // Real Node on macOS reports clang=1; common.gypi only applies
+     // CLANG_CXX_LANGUAGE_STANDARD (gnu++20) to addon builds when clang==1,
+     // and Apple clang's default standard is far older.
+--- a/src/jsc/bindings/SecretsDarwin.cpp
++++ b/src/jsc/bindings/SecretsDarwin.cpp
+@@ -53,7 +53,9 @@
+     OSStatus (*SecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate);
+     OSStatus (*SecItemDelete)(CFDictionaryRef query);
+     CFStringRef (*SecCopyErrorMessageString)(OSStatus status, void* reserved);
++#if !OS(IOS_FAMILY) // [rbun patch] the keychain of iOS has no access lists
+     OSStatus (*SecAccessCreate)(CFStringRef descriptor, CFArrayRef trustedList, SecAccessRef* accessRef);
++#endif
+     Boolean (*CFStringGetCString)(CFStringRef theString, char* buffer, CFIndex bufferSize, CFStringEncoding encoding);
+     const char* (*CFStringGetCStringPtr)(CFStringRef theString, CFStringEncoding encoding);
+     CFIndex (*CFStringGetLength)(CFStringRef theString);
+@@ -115,9 +117,11 @@
+         if (!ptr) return false;
+         kSecReturnData = *(CFStringRef*)ptr;
+ 
++#if !OS(IOS_FAMILY)
+         ptr = dlsym(handle, "kSecAttrAccess");
+         if (!ptr) return false;
+         kSecAttrAccess = *(CFStringRef*)ptr;
++#endif
+ 
+         ptr = dlsym(cf_handle, "kCFBooleanTrue");
+         if (!ptr) return false;
+@@ -157,9 +161,12 @@
+         SecItemUpdate = (OSStatus (*)(CFDictionaryRef, CFDictionaryRef))dlsym(handle, "SecItemUpdate");
+         SecItemDelete = (OSStatus (*)(CFDictionaryRef))dlsym(handle, "SecItemDelete");
+         SecCopyErrorMessageString = (CFStringRef (*)(OSStatus, void*))dlsym(handle, "SecCopyErrorMessageString");
++#if !OS(IOS_FAMILY)
+         SecAccessCreate = (OSStatus (*)(CFStringRef, CFArrayRef, SecAccessRef*))dlsym(handle, "SecAccessCreate");
++        if (!SecAccessCreate) return false;
++#endif
+ 
+-        return CFRelease && CFStringCreateWithCString && CFDataCreate && CFDataGetBytePtr && CFDataGetLength && CFDictionaryCreateMutable && CFDictionaryAddValue && SecItemAdd && SecItemCopyMatching && SecItemUpdate && SecItemDelete && SecCopyErrorMessageString && SecAccessCreate && CFStringGetCString && CFStringGetCStringPtr && CFStringGetLength && CFStringGetMaximumSizeForEncoding;
++        return CFRelease && CFStringCreateWithCString && CFDataCreate && CFDataGetBytePtr && CFDataGetLength && CFDictionaryCreateMutable && CFDictionaryAddValue && SecItemAdd && SecItemCopyMatching && SecItemUpdate && SecItemDelete && SecCopyErrorMessageString && CFStringGetCString && CFStringGetCStringPtr && CFStringGetLength && CFStringGetMaximumSizeForEncoding;
+     }
+ };
+ 
+@@ -304,6 +311,9 @@
+     framework->CFDictionaryAddValue(query.get(),
+         framework->kSecValueData, cfPassword.get());
+ 
++#if OS(IOS_FAMILY)
++    UNUSED_PARAM(allowUnrestrictedAccess);
++#else
+     // For headless CI environments (like MacStadium), optionally create an access object
+     // that allows all applications to access this keychain item without user interaction
+     if (allowUnrestrictedAccess) {
+@@ -324,6 +334,7 @@
+             }
+         }
+     }
++#endif
+ 
+     OSStatus status = framework->SecItemAdd(query.get(), NULL);
+ 
+--- a/src/jsc/bindings/CPUFeatures.cpp
++++ b/src/jsc/bindings/CPUFeatures.cpp
+@@ -69,7 +69,7 @@
+ 
+ #if OS(WINDOWS)
+ #include <windows.h>
+-#elif OS(MACOS)
++#elif OS(DARWIN) // [rbun patch] iOS too
+ #include <sys/sysctl.h>
+ #elif OS(LINUX)
+ #include <sys/auxv.h>
+@@ -93,7 +93,7 @@
+         features |= 1 << static_cast<uint8_t>(AArch64CPUFeature::atomics);
+     if (IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE))
+         features |= 1 << static_cast<uint8_t>(AArch64CPUFeature::sve);
+-#elif OS(MACOS)
++#elif OS(DARWIN) // [rbun patch] iOS too
+     int value = 0;
+     size_t size = sizeof(value);
+     if (sysctlbyname("hw.optional.arm.AdvSIMD", &value, &size, NULL, 0) == 0 && value == 1)
+--- a/src/tcc_sys/tcc.rs
++++ b/src/tcc_sys/tcc.rs
+@@ -29,12 +29,12 @@
+         mod raw {
+             use super::*;
+ 
+-            #[cfg(not(any(target_os = "android", target_os = "freebsd")))]
++            #[cfg(not(any(target_os = "android", target_os = "freebsd", target_os = "ios")))]
+             unsafe extern "C" {
+                 $($(#[$attr])* pub(super) fn $name($($arg: $ty),*) $(-> $ret)?;)*
+             }
+             $(
+-                #[cfg(any(target_os = "android", target_os = "freebsd"))]
++                #[cfg(any(target_os = "android", target_os = "freebsd", target_os = "ios"))]
+                 #[allow(unused_variables, clippy::missing_safety_doc)]
+                 pub(super) unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                     unreachable!(concat!(
+--- a/src/runtime/ffi/ffi_body.rs
++++ b/src/runtime/ffi/ffi_body.rs
+@@ -55,7 +55,7 @@
+ /// This is dangerous as it allows overwriting executable regions of memory.
+ /// Do not pass in user-defined functions (including JSFunctions).
+ fn dangerously_run_without_jit_protections<R>(func: impl FnOnce() -> R) -> R {
+-    const HAS_PROTECTION: bool = cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
++    const HAS_PROTECTION: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+     if HAS_PROTECTION {
+         // SAFETY: aarch64 macOS only; toggles W^X for the current thread
+         unsafe { pthread_jit_write_protect_np(false as c_int) };

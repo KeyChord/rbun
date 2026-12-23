@@ -17,7 +17,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 /// The version of the `bun_embed_*` ABI these declarations describe. A runtime
 /// refuses to start with a library that reports another.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// The bits of a JavaScript value (`EncodedJSValue`, also the C API's
 /// `JSValueRef`). Never zero for a value, so zero stands for "none".

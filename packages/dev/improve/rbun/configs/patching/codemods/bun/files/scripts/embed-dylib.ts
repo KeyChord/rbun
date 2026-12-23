@@ -25,14 +25,17 @@
 import { dirname, join, resolve } from "node:path";
 
 const REPO = resolve(import.meta.dirname, "..");
-const BUILD_DIR = join(REPO, "build/release");
+/** `--ios`: for the iPhone and iPad, with JavaScriptCore from source (`BUN_WEBKIT_PATH`) and without its JIT. */
+const ios = process.argv.includes("--ios");
+const BUILD_DIR = join(REPO, ios ? "build/ios" : "build/release");
 const EXECUTABLE = "bun-profile";
 const RUST_PLAN = "rust-target/plan.json";
 const OUTPUT = "libbun_embed.dylib";
 
-const forwarded = process.argv.slice(2).filter(arg => arg !== "--symbols");
-const keepSymbols = forwarded.length !== process.argv.length - 2;
-const build = [process.execPath, "scripts/build.ts", "--profile=release", "--canary=off", ...forwarded];
+const forwarded = process.argv.slice(2).filter(arg => arg !== "--symbols" && arg !== "--ios");
+const keepSymbols = process.argv.includes("--symbols");
+const platform = ios ? ["--profile=release-local", "--ios=on", "--lto=off", "--build-dir=build/ios"] : ["--profile=release"];
+const build = [process.execPath, "scripts/build.ts", ...platform, "--canary=off", ...forwarded];
 
 function capture(command: string[]): string {
   const result = Bun.spawnSync(command, { cwd: REPO, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
@@ -91,7 +94,10 @@ const input = (pattern: RegExp) => {
   return found;
 };
 const runtimeLib = input(/\/libbun_runtime-[a-f0-9]+\.rlib$/);
-const jscLib = resolve(BUILD_DIR, input(/\/libJavaScriptCore\.a$/));
+// JavaScriptCore from source is linked as objects.
+const jscCode = ios
+  ? inputs.filter(path => /\/JavaScriptCore\//.test(path) && path.endsWith(".o")).map(path => resolve(BUILD_DIR, path))
+  : [resolve(BUILD_DIR, input(/\/libJavaScriptCore\.a$/))];
 
 const [cxx, ...linkWords] = shellWords(capture([...build, "-t", "commands", EXECUTABLE]));
 const linkFlags: string[] = [];
@@ -117,7 +123,7 @@ run([...build, ...targets.map(path => `--target=${path}`)], REPO);
 // ─── Exports ───
 
 // The matching LLVM tool, because the archive holds LTO bitcode.
-const nm = Bun.spawnSync([join(dirname(cxx!), "llvm-nm"), "-gU", jscLib], {
+const nm = Bun.spawnSync([join(dirname(cxx!), "llvm-nm"), "-gU", ...jscCode], {
   stdin: "ignore",
   stdout: "pipe",
   stderr: "pipe",
@@ -126,7 +132,7 @@ const nm = Bun.spawnSync([join(dirname(cxx!), "llvm-nm"), "-gU", jscLib], {
 if (nm.exitCode !== 0) throw new Error(`llvm-nm failed: ${nm.stderr.toString()}`);
 // Bitcode symbols have no address, so llvm-nm prints dashes.
 const jscApi = [...new Set(nm.stdout.toString().match(/(?<= T )_JS[A-Z][A-Za-z0-9]*$/gm))].sort();
-if (jscApi.length === 0) throw new Error("found no JavaScriptCore C API in libJavaScriptCore.a");
+if (jscApi.length === 0) throw new Error("found no JavaScriptCore C API in JavaScriptCore");
 
 const addonApi = (await Bun.file(join(REPO, "src/symbols.txt")).text())
   .split("\n")

@@ -1,0 +1,100 @@
+diff --git a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
+index 9da229f0..a2fd7c5d 100644
+--- a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
++++ b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
+@@ -36,7 +36,7 @@
+ #include <crt_externs.h>
+ #include <mach-o/loader.h>
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
++#include <wtf/spi/cocoa/MachVMSPI.h> // [rbun patch] mach_vm.h is an #error on iOS
+ #endif
+ #if OS(LINUX) || OS(FREEBSD)
+ #include <fcntl.h>
+diff --git a/Source/JavaScriptCore/assembler/FastJITPermissions.h b/Source/JavaScriptCore/assembler/FastJITPermissions.h
+index 19c6d648..88b18947 100644
+--- a/Source/JavaScriptCore/assembler/FastJITPermissions.h
++++ b/Source/JavaScriptCore/assembler/FastJITPermissions.h
+@@ -61,7 +61,7 @@ static ALWAYS_INLINE void threadSelfRestrict()
+ }
+ 
+ #else // Not defined(OS_THREAD_SELF_RESTRICT) && defined(OS_THREAD_SELF_RESTRICT_SUPPORTED)
+-#if OS(DARWIN) && CPU(ARM64)
++#if OS(DARWIN) && CPU(ARM64) && !OS(IOS_FAMILY) // [rbun patch] iOS has no pthread_jit_write_protect_np
+ 
+ #include "JSCConfig.h"
+ 
+diff --git a/Source/JavaScriptCore/assembler/LinkBuffer.cpp b/Source/JavaScriptCore/assembler/LinkBuffer.cpp
+index 33d4fb13..5814f0ad 100644
+--- a/Source/JavaScriptCore/assembler/LinkBuffer.cpp
++++ b/Source/JavaScriptCore/assembler/LinkBuffer.cpp
+@@ -513,8 +513,10 @@ void LinkBuffer::copyCompactAndLinkCode(MacroAssembler& macroAssembler, JITCompi
+ #if ENABLE(CODE_GENERATION)
+     if (g_jscConfig.useFastJITPermissions) {
+         ASSERT(codeOutData == outData);
++#if ENABLE(JIT) // [rbun patch] ExecutableAllocator.cpp has it only then
+         if (Options::dumpJITMemoryPath()) [[unlikely]]
+             dumpJITMemory(outData, outData, m_size);
++#endif
+     } else {
+         ASSERT(codeOutData != outData);
+         performJITMemcpy<jitMemcpyRepatch>(codeOutData, outData, m_size);
+diff --git a/Source/JavaScriptCore/ffi/FFIStubs.cpp b/Source/JavaScriptCore/ffi/FFIStubs.cpp
+index 717e36c0..a7cf73da 100644
+--- a/Source/JavaScriptCore/ffi/FFIStubs.cpp
++++ b/Source/JavaScriptCore/ffi/FFIStubs.cpp
+@@ -33,7 +33,7 @@
+ #endif
+ #if OS(DARWIN)
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
++#include <wtf/spi/cocoa/MachVMSPI.h> // [rbun patch] mach_vm.h is an #error on iOS
+ #endif
+ #endif
+ 
+diff --git a/Source/JavaScriptCore/llint/LLIntOffsetsExtractor.cpp b/Source/JavaScriptCore/llint/LLIntOffsetsExtractor.cpp
+index 21d9ff7d..7f88c827 100644
+--- a/Source/JavaScriptCore/llint/LLIntOffsetsExtractor.cpp
++++ b/Source/JavaScriptCore/llint/LLIntOffsetsExtractor.cpp
+@@ -55,6 +55,7 @@
+ #include "Interpreter.h"
+ #include "JSArray.h"
+ #include "JSArrayBufferView.h"
++#include "JSBoundFunction.h"
+ #include "JSCPtrTag.h"
+ #include "JSCast.h"
+ #include "JSCellInlines.h"
+@@ -84,6 +85,7 @@
+ #include "PinballCompletion.h"
+ #include "PinballHandlerContext.h"
+ #include "PrivateFieldPutKind.h"
++#include "PropertyTable.h"
+ #include "ProtoCallFrame.h"
+ #include "PutByIdFlags.h"
+ #include "RegExpObject.h"
+diff --git a/Source/WTF/wtf/PlatformEnable.h b/Source/WTF/wtf/PlatformEnable.h
+index 393f4276..47115f41 100644
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -1070,7 +1070,7 @@
+ #define ENABLE_CSS_SELECTOR_JIT 1
+ #endif
+ 
+-#if ENABLE(JIT)
++#if ENABLE(JIT) || ENABLE(AOT) // [rbun patch] the ahead-of-time compiler links with it too
+ #if CPU(ARM64)
+ #define ENABLE_BRANCH_COMPACTION 1
+ #endif
+diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+index 27f548a0..68bbb545 100644
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -56,7 +56,7 @@
+ #if OS(DARWIN)
+ 
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
++#include <wtf/spi/cocoa/MachVMSPI.h> // [rbun patch] mach_vm.h is an #error on iOS
+ #include <mach/task.h>
+ 
+ #define BUN_MACOSX 1

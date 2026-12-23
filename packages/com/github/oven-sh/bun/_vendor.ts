@@ -23,6 +23,8 @@ const DIST_DIR = path.join(VENDOR_DIR, "dist");
 const PATCHES_DIR = path.join(ROOT, "packages/dev/improve/rbun/configs/patching");
 const CODEMODS_DIR = path.join(PATCHES_DIR, "codemods");
 const GENERATED_PATCH = path.join(PATCHES_DIR, "bun.gen.patch");
+/** What Bun needs to build for the iPhone and iPad: see the README next to it. */
+const IOS_PATCH = path.join(PATCHES_DIR, "ios/bun.patch");
 /** Carried by every edit the codemods make. */
 const PATCH_MARKER = "[rbun patch]";
 
@@ -241,6 +243,35 @@ function applyPackage(pkg: PatchPackage): void {
   }
 }
 
+/** The files that the iOS patch edits. */
+function iosPatchedFiles(): string[] {
+  return Array.from(fs.readFileSync(IOS_PATCH, "utf8").matchAll(/^\+\+\+ b\/(.+)$/gm), (match) => match[1]!);
+}
+
+/** The Rust sources and manifests under `dir` that ask for macOS by name. */
+function filesNamingMacos(dir: string): string[] {
+  return Array.from(new Bun.Glob("src/**/{*.rs,Cargo.toml}").scanSync({ cwd: dir, dot: true }))
+    .filter((file) => NAMES_MACOS.test(fs.readFileSync(path.join(dir, file), "utf8")))
+    .sort();
+}
+const NAMES_MACOS = /target_os *= *"macos"/;
+
+/**
+ * Lets Bun build for iOS. What its Rust code does for macOS alone it then does for every
+ * Apple system, which is the same thing on a Mac. The rest is a patch.
+ */
+function applyIos(destination: string): void {
+  const files = filesNamingMacos(destination);
+  for (const file of files) {
+    const target = path.join(destination, file);
+    const text = fs.readFileSync(target, "utf8");
+    fs.writeFileSync(target, text.replaceAll(new RegExp(NAMES_MACOS, "g"), 'target_vendor = "apple"'));
+  }
+  console.log(`\n=== ios: ${files.length} files are for every Apple system ===`);
+  // Strict about its context, so that a new Bun can't be patched in the wrong place.
+  run("git", ["apply", IOS_PATCH], { cwd: destination });
+}
+
 function retarget(pkg: PatchPackage, targetDir: string): PatchPackage {
   return { ...pkg, targetDir };
 }
@@ -250,6 +281,7 @@ function materializeDistribution(packages: PatchPackage[], destination = DIST_DI
   for (const pkg of packages) {
     applyPackage(retarget(pkg, destination));
   }
+  applyIos(destination);
 }
 
 function generateDistribution(packages: PatchPackage[]): void {
@@ -271,20 +303,19 @@ function generatedPatchText(packages: PatchPackage[]): string {
   try {
     const pristine = path.join(scratch, "a");
     const patched = path.join(scratch, "b");
+    const edited = [...iosPatchedFiles(), ...filesNamingMacos(SOURCE_DIR)];
+    const added: string[] = [];
     for (const pkg of packages) {
-      for (const bundle of pkg.config.bundles) {
-        const source = path.join(SOURCE_DIR, bundle.path);
-        const destination = path.join(pristine, bundle.path);
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
-        fs.copyFileSync(source, destination);
-      }
-      for (const file of [...pkg.config.bundles.map((bundle) => bundle.path), ...pkg.config.files]) {
-        const source = path.join(pkg.targetDir, file);
-        const destination = path.join(patched, file);
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
-        fs.copyFileSync(source, destination);
-      }
+      edited.push(...pkg.config.bundles.map((bundle) => bundle.path));
+      added.push(...pkg.config.files);
     }
+    const copy = (from: string, to: string, file: string) => {
+      const destination = path.join(to, file);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.copyFileSync(path.join(from, file), destination);
+    };
+    for (const file of new Set(edited)) copy(SOURCE_DIR, pristine, file);
+    for (const file of new Set([...edited, ...added])) copy(DIST_DIR, patched, file);
     const diff = run("git", ["diff", "--no-index", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "a", "b"], {
       cwd: scratch,
       okExitCodes: [0, 1],

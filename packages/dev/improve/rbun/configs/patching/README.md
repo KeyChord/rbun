@@ -18,6 +18,7 @@ packages/com/github/oven-sh/bun/
 packages/dev/improve/rbun/configs/patching/
   jssg-node-patch.ts      shared exact-edit helper
   bun.gen.patch           GENERATED review diff: src versus patched dist
+  ios/                    patches that let Bun and its WebKit build for iOS
   codemods/bun/
     patch.json            upstream, dist target, edited bundles, added files
     codemod.ts            JSSG transformation

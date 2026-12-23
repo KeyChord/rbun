@@ -21,8 +21,9 @@ rbun is the JavaScript runtime embedded in
 
 ## Status
 
-- **macOS only.** Bun is linked as the shared library `libbun_embed.dylib`,
-  and rbun's link step only produces the macOS dylib.
+- **macOS, and iOS from source.** Bun is linked as the shared library
+  `libbun_embed.dylib`. The one for iOS has no JIT, and is not published:
+  `bun run _build-bun --ios` builds it, for devices and not for the simulator.
 - **Bun 1.5.0** is the pinned upstream revision (`oven-sh/bun` commit
   `9749a871ac9f`).
 - **Rust crates:** [`rbun`](https://crates.io/crates/rbun) and
@@ -61,7 +62,7 @@ that is unset, from the checkout's
 the build fails and prints the commands that download it, which are these:
 
 ```sh
-release="bun-embed-9749a871ac9f-abi3" # rbun 0.4.0 / Bun 1.5.0
+release="bun-embed-9749a871ac9f-abi4" # rbun 0.4.0 / Bun 1.5.0
 dir="$HOME/.cache/rbun/$release"
 mkdir -p "$dir"
 curl -fL -o "$dir/libbun_embed.dylib" \
@@ -333,9 +334,9 @@ it is not a drop-in replacement for every rquickjs or Bun executable feature.
   start of an embedding executable. On macOS, `Bun.WebView` re-executes that
   executable with a private environment marker; this hook transfers the child
   to Bun's native WebKit host loop before argument parsing or JSC startup.
-- **Platform support.** The shared-library build/link workflow is macOS-only:
-  rbun's embedding link script (`embed-dylib.ts`) only produces
-  `libbun_embed.dylib`, although Bun itself supports more platforms.
+- **Platform support.** The shared library is built for macOS and iOS only,
+  although Bun itself supports more platforms. On iOS there is no JIT, no
+  `bun:ffi`, and no starting of processes.
 
 ## Bun differential compatibility suite
 
