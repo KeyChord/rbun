@@ -188,6 +188,20 @@ index 0000000..3106afb
 +);
 +const size = (Bun.file(join(BUILD_DIR, OUTPUT)).size / 1e6).toFixed(1);
 +console.log(`[embed-dylib] ${OUTPUT}: ${size} MB in ${((performance.now() - started) / 1000).toFixed(0)}s`);
+diff --git a/src/jsc/bindings/BunPlugin.cpp b/src/jsc/bindings/BunPlugin.cpp
+index 701ec3f..03f1cbd 100644
+--- a/src/jsc/bindings/BunPlugin.cpp
++++ b/src/jsc/bindings/BunPlugin.cpp
+@@ -10513,6 +10513,9 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * global
+     plugins.waitingModuleMocks = WTF::move(waitingModuleMocks);
+     plugins.moduleMocksWithTurn = WTF::move(moduleMocksWithTurn);
+     global->onResolvePlugins.clear();
++    // [rbun patch] the host's plugins stay. Defined in RbunEmbed.cpp.
++    void rbunRestoreModuleHooks(Zig::GlobalObject*);
++    rbunRestoreModuleHooks(global);
+ #if ENABLE(AOT)
+     if (global->vm().hasCompiledCode())
+         JSC::AOT::didChangePlugins(global);
 diff --git a/src/jsc/bindings/MimallocOverrideDarwin.cpp b/src/jsc/bindings/MimallocOverrideDarwin.cpp
 index 89669a0..8506415 100644
 --- a/src/jsc/bindings/MimallocOverrideDarwin.cpp
@@ -226,10 +240,10 @@ index 8c69351..bf55732 100644
  {
 diff --git a/src/jsc/bindings/RbunEmbed.cpp b/src/jsc/bindings/RbunEmbed.cpp
 new file mode 100644
-index 0000000..78f2dee
+index 0000000..b06bfeb
 --- /dev/null
 +++ b/src/jsc/bindings/RbunEmbed.cpp
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1533 @@
 +// [rbun patch] The value-level half of rbun's embedding ABI.
 +//
 +// JavaScriptCore's public C API covers most of what a host needs, but not the
@@ -552,13 +566,22 @@ index 0000000..78f2dee
 +    ExecutableBase* lastUnlinked { nullptr };
 +    PropertyCache properties {};
 +    PlainModuleCache plainModules {};
++    // The plugins of `bun_embed_module_set_hooks`, to add them again after
++    // `Bun.plugin.clearAll()`.
++    Strong<JSObject> onResolve {};
++    Strong<JSObject> onLoad {};
++    String moduleNamespace {};
 +};
++
++// The host of this thread, for `Bun.plugin.clearAll()`. Null in a worker.
++static thread_local Host* hostOfThread = nullptr;
 +
 +RBUN_EXPORT Host* bun_embed_host_create(JSGlobalObject* globalObject)
 +{
 +    auto* zigGlobalObject = static_cast<Zig::GlobalObject*>(globalObject);
 +    auto* host = new Host { .globalObject = zigGlobalObject, .vm = getVM(globalObject), .bunVM = zigGlobalObject->bunVM() };
 +    host->vm.heap.addObserver(&host->properties);
++    hostOfThread = host;
 +    // Registers the thread, which `HostEntryScope` counts on.
 +    VMEntryScope entryScope(host->vm, globalObject);
 +    return host;
@@ -759,6 +782,9 @@ index 0000000..78f2dee
 +    }
 +    if (takeException(scope, exception)) [[unlikely]]
 +        return {};
++    // The entry scope may have had work to do that unlinked the code, and then nothing ran.
++    if (!result) [[unlikely]]
++        return callUnlinked(*host, function, JSValue::decode(thisValue), arguments, argumentCount, exception);
 +    didRunScript(*host);
 +    return JSValue::encode(result);
 +}
@@ -821,19 +847,32 @@ index 0000000..78f2dee
 +
 +// ─── Modules ─────────────────────────────────────────────────────────────
 +
++static void appendModuleHooks(Host& host)
++{
++    auto& vm = host.vm;
++    auto* everything = RegExp::create(vm, ".*"_s, {});
++    String ofFiles;
++    host.globalObject->onResolvePlugins.append(vm, everything, host.onResolve.get(), ofFiles);
++    host.globalObject->onResolvePlugins.append(vm, everything, host.onResolve.get(), host.moduleNamespace);
++    host.globalObject->onLoadPlugins.append(vm, everything, host.onLoad.get(), host.moduleNamespace);
++}
++
++static void restoreModuleHooks(Zig::GlobalObject* globalObject)
++{
++    auto* host = hostOfThread;
++    if (host && host->globalObject == globalObject && host->onResolve)
++        appendModuleHooks(*host);
++}
++
 +// What `Bun.plugin` does with an `onResolve` for the names in files and in modules of the
 +// host, and with an `onLoad` for the modules of the host.
 +RBUN_EXPORT void bun_embed_module_set_hooks(Host* host, EncodedJSValue onResolve, EncodedJSValue onLoad, const uint8_t* namespaceName, size_t namespaceLength)
 +{
 +    auto& vm = host->vm;
-+    auto* resolve = asObject(JSValue::decode(onResolve));
-+    auto* load = asObject(JSValue::decode(onLoad));
-+    auto* everything = RegExp::create(vm, ".*"_s, {});
-+    String ofFiles;
-+    String ofHost = stringFromUTF8(namespaceName, namespaceLength);
-+    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofFiles);
-+    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofHost);
-+    host->globalObject->onLoadPlugins.append(vm, everything, load, ofHost);
++    host->onResolve.set(vm, asObject(JSValue::decode(onResolve)));
++    host->onLoad.set(vm, asObject(JSValue::decode(onLoad)));
++    host->moduleNamespace = stringFromUTF8(namespaceName, namespaceLength);
++    appendModuleHooks(*host);
 +}
 +
 +using ModuleType = ScriptFetchParameters::Type;
@@ -1005,6 +1044,8 @@ index 0000000..78f2dee
 +    entry->provideModule(vm, record);
 +    entry->markLoaded();
 +
++    // As the loader does once it has fetched what the module imports, which is nothing.
++    record->setStatus(CyclicModuleRecord::Status::Unlinked);
 +    record->link(globalObject, nullptr);
 +    // The module has its code now. Most are never evaluated again, and what the cache holds
 +    // is marked in each garbage collection. If this one is, `plainModules` knows it, and its
@@ -1075,14 +1116,19 @@ index 0000000..78f2dee
 +            return {};
 +        // Bun has a CommonJS module wait for others only when a module imports it.
 +        auto* promise = uncheckedDowncast<JSPromise>(fetched);
-+        if (promise->status() != JSPromise::Status::Fulfilled) {
-+            RELEASE_ASSERT(promise->status() == JSPromise::Status::Rejected);
++        if (promise->status() == JSPromise::Status::Rejected) {
 +            host->needsCheckpoint = true;
 +            return JSValue::encode(promise);
 +        }
-+        globalObject->moduleLoader()->provideFetch(globalObject, identifier, ModuleType::JavaScript, promise->result());
-+        if (takeException(scope, exception)) [[unlikely]]
-+            return {};
++        if (promise->status() == JSPromise::Status::Fulfilled) {
++            globalObject->moduleLoader()->provideFetch(globalObject, identifier, ModuleType::JavaScript, promise->result());
++            if (takeException(scope, exception)) [[unlikely]]
++                return {};
++        } else {
++            // Held back until other imports are done. The loader below fetches the module
++            // itself, and reports what goes wrong.
++            promise->markAsHandled();
++        }
 +    }
 +
 +    auto* loaded = globalObject->moduleLoader()->requestImportModuleForKey(globalObject, identifier, Identifier::fromString(vm, "."_s), nullptr, nullptr);
@@ -1724,6 +1770,13 @@ index 0000000..78f2dee
 +}
 +
 +} // namespace RbunEmbed
++
++// For `jsFunctionBunPluginClear`, from the codemod: `Bun.plugin.clearAll()` is for the
++// plugins of script, and takes the host's along.
++void rbunRestoreModuleHooks(Zig::GlobalObject* globalObject)
++{
++    RbunEmbed::restoreModuleHooks(globalObject);
++}
 diff --git a/src/jsc/bindings/ZigGlobalObject.cpp b/src/jsc/bindings/ZigGlobalObject.cpp
 index cedbd9e..883bbd9 100644
 --- a/src/jsc/bindings/ZigGlobalObject.cpp
@@ -1910,10 +1963,10 @@ index 0000000..f02edb5
 +}
 diff --git a/src/runtime/embed.rs b/src/runtime/embed.rs
 new file mode 100644
-index 0000000..619a3bf
+index 0000000..956769e
 --- /dev/null
 +++ b/src/runtime/embed.rs
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,722 @@
 +//! `bun_embed_*`: the C ABI that rbun uses to host Bun's VM inside another
 +//! process. The Rust side of it is `crates/rbun/src/ffi.rs`.
 +//!
@@ -1955,6 +2008,8 @@ index 0000000..619a3bf
 +    static ERROR_CALLBACK: Cell<Option<(ErrorCallback, *mut c_void)>> = const { Cell::new(None) };
 +    static IN_ERROR_CALLBACK: Cell<bool> = const { Cell::new(false) };
 +    static TEST_REPORTER: Cell<Option<&'static CommandLineReporter>> = const { Cell::new(None) };
++    /// A VM is never taken down, so a thread gets one even if setting it up fails.
++    static HAS_VM: Cell<bool> = const { Cell::new(false) };
 +}
 +
 +/// Bytes that the host lends for one call. `ptr` may be null when `len` is 0.
@@ -2140,6 +2195,9 @@ index 0000000..619a3bf
 +/// # Safety
 +/// That of [`bun_embed_vm_create`].
 +unsafe fn create_vm(options: &BunEmbedVmOptions) -> Result<&'static VirtualMachine, String> {
++    if HAS_VM.get() {
++        return Err("this thread has a virtual machine already, which could not be set up".into());
++    }
 +    let test_mode = options.test_mode;
 +    // SAFETY: the caller's contract, here and for the other byte ranges.
 +    let cwd = unsafe { options.cwd.as_slice() };
@@ -2190,6 +2248,7 @@ index 0000000..619a3bf
 +        },
 +    )
 +    .map_err(|error| format!("Bun could not create its virtual machine: {error:?}"))?;
++    HAS_VM.set(true);
 +
 +    if test_mode {
 +        // SAFETY: `init` just made this loader, and nothing else reads it before this returns.

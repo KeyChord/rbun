@@ -248,3 +248,14 @@ fn resizable_and_shared_buffers() {
         assert!(moved.to_vec().is_err());
     })
 }
+
+/// More than JavaScriptCore can hold is an error, and does not stop the process.
+/// The zeroed memory is never touched.
+#[test]
+fn an_array_buffer_longer_than_4_gib_is_refused() {
+    test_with(|ctx| {
+        let error = ArrayBuffer::new(ctx, vec![0u8; (1 << 32) + 1]).expect_err("too long");
+        assert!(error.is_exception());
+        assert!(ctx.catch().into_exception().is_some());
+    });
+}

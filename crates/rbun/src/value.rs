@@ -886,6 +886,11 @@ impl<'js> Promise<'js> {
     /// Await the promise in Rust, in the future given to
     /// [`AsyncContext::async_with`](crate::AsyncContext::async_with) or
     /// [`Ctx::spawn`].
+    ///
+    /// A rejection is the pending exception, of which there is one. When several
+    /// promises are awaited together, take each with
+    /// [`catch`](crate::CatchResultExt::catch) as its own future completes, or a
+    /// later rejection replaces it.
     pub fn into_future<V: FromJs<'js>>(self) -> PromiseFuture<'js, V> {
         self.set_handled();
         PromiseFuture::new(self)

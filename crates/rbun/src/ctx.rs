@@ -5,7 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use crate::async_rt::{BusyRounds, Wait, Waiting};
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Exception, Result};
 use crate::ffi::{self, RawGlobal, RawValue};
 use crate::function::Function;
 use crate::heap::Handle;
@@ -201,6 +201,7 @@ impl<'js> Ctx<'js> {
     /// and `import()` in the script resolves from it if it is a `file://` URL.
     pub fn eval_with_source_url<V: FromJs<'js>, S: AsRef<[u8]>>(&self, source: S, source_url: &str) -> Result<V> {
         let source = core::str::from_utf8(source.as_ref())?;
+        self.check_text_length(source)?;
         // SAFETY: a live context. The call copies both strings.
         let value = self.check_script(|exception| unsafe {
             ffi::bun_embed_evaluate(self.host(), source.as_ptr(), source.len(), source_url.as_ptr(), source_url.len(), exception)
@@ -483,6 +484,15 @@ impl<'js> Ctx<'js> {
         unsafe { Value::from_raw(*self, ffi::bun_embed_error_create(self.global(), kind as i32, message.as_ptr(), message.len())) }
     }
 
+    /// Fail for text that is longer than a JavaScript string can be, which the
+    /// calls that do not make a string of it first cannot report.
+    fn check_text_length(&self, text: &str) -> Result<()> {
+        if text.len() > i32::MAX as usize {
+            return Err(Exception::throw_range(self, "the text is longer than a JavaScript string can be"));
+        }
+        Ok(())
+    }
+
     /// `new Error(message)`.
     pub fn new_error(&self, message: &str) -> Value<'js> {
         self.error_of(ErrorKind::Error, message)
@@ -511,6 +521,7 @@ impl<'js> Ctx<'js> {
     /// `JSON.parse(json)`.
     pub fn json_parse<S: AsRef<[u8]>>(&self, json: S) -> Result<Value<'js>> {
         let json = core::str::from_utf8(json.as_ref())?;
+        self.check_text_length(json)?;
         // SAFETY: a live context. The call reads the text.
         self.check_value(|exception| unsafe { ffi::bun_embed_json_parse(self.global(), json.as_ptr(), json.len(), exception) })
     }
@@ -685,7 +696,11 @@ impl<'js> Ctx<'js> {
     }
 
     fn keep(&self, name: &'static str, value: Value<'js>) {
-        self.inner.helpers.borrow_mut().insert(name, value.into_handle());
+        let previous = self.inner.helpers.borrow_mut().insert(name, value.into_handle());
+        // Making the helpers can get here again.
+        if let Some(previous) = previous {
+            self.inner.heap.release(&previous);
+        }
     }
 }
 

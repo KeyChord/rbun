@@ -573,6 +573,8 @@ impl<'js> Function<'js> {
     where
         F: IntoJsFunc<'js, P> + 'js,
     {
+        // As in `Class::instance`.
+        ctx.inner.heap.free_dead();
         let host = HostData::new::<HostFunction<F>>(&ctx.inner.heap);
         let data = Box::into_raw(Box::new(HostFunction { host, inner: ctx.inner, f }));
         let length = u32::try_from(F::param_requirements().min).unwrap_or(u32::MAX);

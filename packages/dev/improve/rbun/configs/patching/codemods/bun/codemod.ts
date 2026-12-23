@@ -33,6 +33,9 @@
  *                               gives transpiled, through a function that is
  *                               private to this file. A plugin's `onLoad` is the
  *                               only other way to it, with two calls into script.
+ *   src/jsc/bindings/BunPlugin.cpp
+ *                               `Bun.plugin.clearAll()` keeps the plugins that
+ *                               rbun's modules are loaded through.
  *   src/jsc/bindings/MimallocOverrideDarwin.cpp
  *                               Bun's `operator new` and `operator delete`,
  *                               which the executable exports to the whole
@@ -71,6 +74,10 @@ async function codemod(root: SgRoot<Cpp | Rust>): Promise<string | null> {
   // src/jsc/bindings/ModuleLoader.cpp: where the source of a module comes from.
   if (source.includes("JSValue fetchESMSourceCodeAsync(") && source.includes("static JSValue fetchESMSourceCode(")) {
     return patchModuleLoader(root);
+  }
+  // src/jsc/bindings/BunPlugin.cpp: `Bun.plugin`.
+  if (source.includes("BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear,")) {
+    return patchPluginClear(root);
   }
   // src/jsc/bindings/MimallocOverrideDarwin.cpp: the allocator on macOS.
   if (source.includes("#define BUN_CALLED_FROM_EXECUTABLE")) {
@@ -205,6 +212,28 @@ JSValue fetchESMSourceCodeOfHost(Zig::GlobalObject* globalObject, JSC::JSString*
     CodeString source { contentsFromBytes(contents, length), JSValue(), loader };
     return fetchESMSourceCode<true>(globalObject, nullptr, specifierJS, &res, specifier, &referrer, nullptr, false, &source);
 }`,
+        },
+      ],
+    },
+  ]);
+}
+
+/**
+ * `src/jsc/bindings/BunPlugin.cpp`: `Bun.plugin.clearAll()` must not take away the
+ * plugins through which Bun asks the host for its modules.
+ */
+function patchPluginClear(root: SgRoot<Cpp>): string | null {
+  return applyJssgNodePatches(root, [
+    {
+      contains: "global->onResolvePlugins.clear();",
+      replacements: [
+        {
+          from: `global->onResolvePlugins.clear();`,
+          marker: MARKER,
+          to: `global->onResolvePlugins.clear();
+    // ${MARKER} the host's plugins stay. Defined in RbunEmbed.cpp.
+    void rbunRestoreModuleHooks(Zig::GlobalObject*);
+    rbunRestoreModuleHooks(global);`,
         },
       ],
     },

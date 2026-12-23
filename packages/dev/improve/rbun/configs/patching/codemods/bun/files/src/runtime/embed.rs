@@ -39,6 +39,8 @@ thread_local! {
     static ERROR_CALLBACK: Cell<Option<(ErrorCallback, *mut c_void)>> = const { Cell::new(None) };
     static IN_ERROR_CALLBACK: Cell<bool> = const { Cell::new(false) };
     static TEST_REPORTER: Cell<Option<&'static CommandLineReporter>> = const { Cell::new(None) };
+    /// A VM is never taken down, so a thread gets one even if setting it up fails.
+    static HAS_VM: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Bytes that the host lends for one call. `ptr` may be null when `len` is 0.
@@ -224,6 +226,9 @@ pub(crate) unsafe extern "C" fn bun_embed_vm_create(
 /// # Safety
 /// That of [`bun_embed_vm_create`].
 unsafe fn create_vm(options: &BunEmbedVmOptions) -> Result<&'static VirtualMachine, String> {
+    if HAS_VM.get() {
+        return Err("this thread has a virtual machine already, which could not be set up".into());
+    }
     let test_mode = options.test_mode;
     // SAFETY: the caller's contract, here and for the other byte ranges.
     let cwd = unsafe { options.cwd.as_slice() };
@@ -274,6 +279,7 @@ unsafe fn create_vm(options: &BunEmbedVmOptions) -> Result<&'static VirtualMachi
         },
     )
     .map_err(|error| format!("Bun could not create its virtual machine: {error:?}"))?;
+    HAS_VM.set(true);
 
     if test_mode {
         // SAFETY: `init` just made this loader, and nothing else reads it before this returns.

@@ -680,3 +680,47 @@ fn statics_without_a_constructor() {
         assert!(error.to_string().contains("TypeError: Statics has no constructor for JavaScript"), "{error}");
     })
 }
+
+/// Rust code that makes instances and never calls into script still has the dead
+/// ones freed.
+#[test]
+fn a_loop_of_instances_frees_the_dead_ones() {
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    #[rbun::class]
+    #[derive(rbun::derive::Trace, rbun::derive::JsLifetime)]
+    struct Large {
+        bytes: Vec<u8>,
+    }
+
+    #[rbun::methods]
+    impl Large {}
+
+    impl Drop for Large {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    test_with(|ctx| {
+        for _ in 0..2000 {
+            ctx.report_memory(1 << 20);
+            Class::instance(ctx, Large { bytes: Vec::new() }).unwrap();
+        }
+        assert!(DROPPED.load(Ordering::SeqCst) > 0, "no instance was freed");
+    });
+}
+
+/// `TRACES` of a type that contains itself must not depend on itself.
+#[test]
+fn derive_trace_for_a_recursive_type() {
+    #[derive(rbun::derive::Trace)]
+    #[allow(dead_code)]
+    struct Node<'js> {
+        children: Vec<Node<'js>>,
+        next: Option<Box<Self>>,
+        function: Option<rbun::Function<'js>>,
+    }
+
+    const { assert!(<Node as Trace>::TRACES) };
+}

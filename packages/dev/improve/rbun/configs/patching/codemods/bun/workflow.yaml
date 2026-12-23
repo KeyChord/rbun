@@ -37,3 +37,4 @@ nodes:
             - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/ZigGlobalObject.cpp"
             - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/ModuleLoader.cpp"
             - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/MimallocOverrideDarwin.cpp"
+            - "packages/com/github/oven-sh/bun/dist/src/jsc/bindings/BunPlugin.cpp"

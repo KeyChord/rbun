@@ -1,5 +1,5 @@
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned};
+use proc_macro2::{Ident, TokenStream, TokenTree};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Error, Field, Fields, GenericParam, Lifetime, Result, parse_quote};
 
@@ -27,6 +27,15 @@ fn is_traced(field: &Field) -> Result<bool> {
     Ok(traced)
 }
 
+/// Whether a field's type refers to the type that has it.
+fn mentions(tokens: TokenStream, name: &Ident) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => ident == *name || ident == "Self",
+        TokenTree::Group(group) => mentions(group.stream(), name),
+        _ => false,
+    })
+}
+
 pub fn trace(item: &DeriveInput) -> Result<TokenStream> {
     let ident = &item.ident;
     let (js, own) = js_lifetime_of(item)?;
@@ -44,7 +53,8 @@ pub fn trace(item: &DeriveInput) -> Result<TokenStream> {
             let ty = &field.ty;
             patterns.push(quote!(#member: #binding));
             calls.push(quote_spanned!(ty.span()=> <#ty as ::rbun::Trace<#js>>::trace(#binding, __tracer);));
-            traced_types.push(ty.clone());
+            // `TRACES` of a recursive type cannot ask for its own.
+            traced_types.push(if mentions(ty.to_token_stream(), ident) { None } else { Some(ty.clone()) });
         }
         Ok((quote!({ #(#patterns,)* .. }), quote!({ #(#calls)* })))
     };
@@ -77,11 +87,15 @@ pub fn trace(item: &DeriveInput) -> Result<TokenStream> {
     }
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = item.generics.split_for_impl();
+    let traces = traced_types.iter().map(|ty| match ty {
+        Some(ty) => quote!(<#ty as ::rbun::Trace<#js>>::TRACES),
+        None => quote!(true),
+    });
     Ok(quote! {
         // SAFETY: it passes on what its fields own, and does nothing else.
         #[automatically_derived]
         unsafe impl #impl_generics ::rbun::Trace<#js> for #ident #ty_generics #where_clause {
-            const TRACES: bool = false #(|| <#traced_types as ::rbun::Trace<#js>>::TRACES)*;
+            const TRACES: bool = false #(|| #traces)*;
 
             fn trace<'__a>(&self, __tracer: ::rbun::Tracer<'__a, #js>) {
                 #body

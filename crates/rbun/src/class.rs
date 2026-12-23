@@ -125,6 +125,9 @@ type Marker<C> = PhantomData<fn(C) -> C>;
 impl<'js, C: JsClass<'js> + 'js> Class<'js, C> {
     /// Make an instance.
     pub fn instance(ctx: Ctx<'js>, value: C) -> Result<Self> {
+        // A loop that makes instances may never call into script, which is where
+        // dead ones are otherwise freed.
+        ctx.inner.heap.free_dead();
         let structure = Self::structure(&ctx)?;
         let heap = &ctx.inner.heap;
         let data: *mut Instance<C> = Box::into_raw(Box::new(Instance::new(heap, type_id::<C>(), value)));

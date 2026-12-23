@@ -470,9 +470,12 @@ fn load<'js>(ctx: Ctx<'js>, name: String) -> Result<Object<'js>> {
         }
         Load::Exports(exports) => exports,
         Load::Def(evaluate, declared) => {
-            let exports = Exports { object: Object::new(ctx)?, declared };
+            let exports = Exports { object: Object::new(ctx)?, declared: declared.clone() };
             evaluate(&ctx, &exports)?;
-            if let Some(entry) = ctx.inner.modules.borrow_mut().entries.get_mut(name.as_str()) {
+            // Unless `evaluate` has declared the name anew.
+            if let Some(entry) = ctx.inner.modules.borrow_mut().entries.get_mut(name.as_str())
+                && matches!(&entry.source, ModuleSource::Def { declared: current, .. } if Rc::ptr_eq(current, &declared))
+            {
                 entry.source = ModuleSource::Exports(store(exports.object.clone()));
             }
             exports.object

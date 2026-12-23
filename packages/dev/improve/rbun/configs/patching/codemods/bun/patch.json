@@ -19,6 +19,10 @@
       "language": "cpp"
     },
     {
+      "path": "src/jsc/bindings/BunPlugin.cpp",
+      "language": "cpp"
+    },
+    {
       "path": "src/jsc/bindings/MimallocOverrideDarwin.cpp",
       "language": "cpp"
     }

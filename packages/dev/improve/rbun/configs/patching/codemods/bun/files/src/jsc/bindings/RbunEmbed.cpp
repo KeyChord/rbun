@@ -320,13 +320,22 @@ struct Host {
     ExecutableBase* lastUnlinked { nullptr };
     PropertyCache properties {};
     PlainModuleCache plainModules {};
+    // The plugins of `bun_embed_module_set_hooks`, to add them again after
+    // `Bun.plugin.clearAll()`.
+    Strong<JSObject> onResolve {};
+    Strong<JSObject> onLoad {};
+    String moduleNamespace {};
 };
+
+// The host of this thread, for `Bun.plugin.clearAll()`. Null in a worker.
+static thread_local Host* hostOfThread = nullptr;
 
 RBUN_EXPORT Host* bun_embed_host_create(JSGlobalObject* globalObject)
 {
     auto* zigGlobalObject = static_cast<Zig::GlobalObject*>(globalObject);
     auto* host = new Host { .globalObject = zigGlobalObject, .vm = getVM(globalObject), .bunVM = zigGlobalObject->bunVM() };
     host->vm.heap.addObserver(&host->properties);
+    hostOfThread = host;
     // Registers the thread, which `HostEntryScope` counts on.
     VMEntryScope entryScope(host->vm, globalObject);
     return host;
@@ -527,6 +536,9 @@ RBUN_EXPORT EncodedJSValue bun_embed_call(Host* host, EncodedJSValue encodedFunc
     }
     if (takeException(scope, exception)) [[unlikely]]
         return {};
+    // The entry scope may have had work to do that unlinked the code, and then nothing ran.
+    if (!result) [[unlikely]]
+        return callUnlinked(*host, function, JSValue::decode(thisValue), arguments, argumentCount, exception);
     didRunScript(*host);
     return JSValue::encode(result);
 }
@@ -589,19 +601,32 @@ RBUN_EXPORT EncodedJSValue bun_embed_evaluate(Host* host, const uint8_t* source,
 
 // ─── Modules ─────────────────────────────────────────────────────────────
 
+static void appendModuleHooks(Host& host)
+{
+    auto& vm = host.vm;
+    auto* everything = RegExp::create(vm, ".*"_s, {});
+    String ofFiles;
+    host.globalObject->onResolvePlugins.append(vm, everything, host.onResolve.get(), ofFiles);
+    host.globalObject->onResolvePlugins.append(vm, everything, host.onResolve.get(), host.moduleNamespace);
+    host.globalObject->onLoadPlugins.append(vm, everything, host.onLoad.get(), host.moduleNamespace);
+}
+
+static void restoreModuleHooks(Zig::GlobalObject* globalObject)
+{
+    auto* host = hostOfThread;
+    if (host && host->globalObject == globalObject && host->onResolve)
+        appendModuleHooks(*host);
+}
+
 // What `Bun.plugin` does with an `onResolve` for the names in files and in modules of the
 // host, and with an `onLoad` for the modules of the host.
 RBUN_EXPORT void bun_embed_module_set_hooks(Host* host, EncodedJSValue onResolve, EncodedJSValue onLoad, const uint8_t* namespaceName, size_t namespaceLength)
 {
     auto& vm = host->vm;
-    auto* resolve = asObject(JSValue::decode(onResolve));
-    auto* load = asObject(JSValue::decode(onLoad));
-    auto* everything = RegExp::create(vm, ".*"_s, {});
-    String ofFiles;
-    String ofHost = stringFromUTF8(namespaceName, namespaceLength);
-    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofFiles);
-    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofHost);
-    host->globalObject->onLoadPlugins.append(vm, everything, load, ofHost);
+    host->onResolve.set(vm, asObject(JSValue::decode(onResolve)));
+    host->onLoad.set(vm, asObject(JSValue::decode(onLoad)));
+    host->moduleNamespace = stringFromUTF8(namespaceName, namespaceLength);
+    appendModuleHooks(*host);
 }
 
 using ModuleType = ScriptFetchParameters::Type;
@@ -773,6 +798,8 @@ static JSPromise* importPlainModule(Host& host, ModuleRegistryEntry* entry, cons
     entry->provideModule(vm, record);
     entry->markLoaded();
 
+    // As the loader does once it has fetched what the module imports, which is nothing.
+    record->setStatus(CyclicModuleRecord::Status::Unlinked);
     record->link(globalObject, nullptr);
     // The module has its code now. Most are never evaluated again, and what the cache holds
     // is marked in each garbage collection. If this one is, `plainModules` knows it, and its
@@ -843,14 +870,19 @@ RBUN_EXPORT EncodedJSValue bun_embed_module_import(Host* host, const uint8_t* ke
             return {};
         // Bun has a CommonJS module wait for others only when a module imports it.
         auto* promise = uncheckedDowncast<JSPromise>(fetched);
-        if (promise->status() != JSPromise::Status::Fulfilled) {
-            RELEASE_ASSERT(promise->status() == JSPromise::Status::Rejected);
+        if (promise->status() == JSPromise::Status::Rejected) {
             host->needsCheckpoint = true;
             return JSValue::encode(promise);
         }
-        globalObject->moduleLoader()->provideFetch(globalObject, identifier, ModuleType::JavaScript, promise->result());
-        if (takeException(scope, exception)) [[unlikely]]
-            return {};
+        if (promise->status() == JSPromise::Status::Fulfilled) {
+            globalObject->moduleLoader()->provideFetch(globalObject, identifier, ModuleType::JavaScript, promise->result());
+            if (takeException(scope, exception)) [[unlikely]]
+                return {};
+        } else {
+            // Held back until other imports are done. The loader below fetches the module
+            // itself, and reports what goes wrong.
+            promise->markAsHandled();
+        }
     }
 
     auto* loaded = globalObject->moduleLoader()->requestImportModuleForKey(globalObject, identifier, Identifier::fromString(vm, "."_s), nullptr, nullptr);
@@ -1492,3 +1524,10 @@ RBUN_EXPORT void bun_embed_post(uint32_t contextId, void (*callback)(void* data)
 }
 
 } // namespace RbunEmbed
+
+// For `jsFunctionBunPluginClear`, from the codemod: `Bun.plugin.clearAll()` is for the
+// plugins of script, and takes the host's along.
+void rbunRestoreModuleHooks(Zig::GlobalObject* globalObject)
+{
+    RbunEmbed::restoreModuleHooks(globalObject);
+}

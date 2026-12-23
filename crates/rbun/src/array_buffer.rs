@@ -7,7 +7,7 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::ctx::Ctx;
-use crate::error::{AsSliceError, Error, Result};
+use crate::error::{AsSliceError, Error, Exception, Result};
 use crate::ffi::{self, BufferKind, typed_array};
 use crate::heap::{Kind, Trace, Tracer};
 use crate::runtime::JsLifetime;
@@ -117,6 +117,9 @@ fn slice_of<T: TypedArrayItem>(bytes: Option<&[u8]>) -> Result<&[T]> {
 
 // ─── ArrayBuffer ─────────────────────────────────────────────────────────
 
+/// `MAX_ARRAY_BUFFER_SIZE` of JavaScriptCore.
+const MAX_BYTE_LENGTH: u64 = 1 << 32;
+
 /// An `ArrayBuffer`.
 #[repr(transparent)]
 #[derive(Clone)]
@@ -132,6 +135,10 @@ impl<'js> ArrayBuffer<'js> {
         }
         let mut items: Box<Vec<T>> = Box::new(items.into());
         let (bytes, byte_length) = (items.as_mut_ptr(), size_of_val(items.as_slice()));
+        // JavaScriptCore stops the process if it gets more.
+        if byte_length as u64 > MAX_BYTE_LENGTH {
+            return Err(Exception::throw_range(&ctx, "the ArrayBuffer would be longer than 4 GiB"));
+        }
         // SAFETY: a live context. The buffer owns the memory from here on, also if
         // the call fails, and may free it on any thread: `T` is a number.
         ctx.check_value(|exception| unsafe {
@@ -181,7 +188,9 @@ impl<'js> ArrayBuffer<'js> {
     ///   grow the WebAssembly memory it belongs to. Most calls into the runtime can
     ///   run script, such as `Object::get`, and so can any `await`;
     /// - no other thread writes to it. One can if it is a `SharedArrayBuffer`, or
-    ///   shared WebAssembly memory.
+    ///   shared WebAssembly memory;
+    /// - nothing asks a typed array for its buffer, as [`TypedArray::arraybuffer`]
+    ///   does. The items of a small one may move when it first gets one.
     pub unsafe fn as_bytes(&self) -> Option<&[u8]> {
         // SAFETY: from the caller.
         unsafe { borrow_bytes(self) }

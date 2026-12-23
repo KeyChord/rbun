@@ -15,6 +15,7 @@ embeddable by rbun. Applied to the generated Bun `dist/` by
 | `src/runtime/cli/test_command.rs` | Mount `test_command_embed.rs` as a child module, and re-export what `embed.rs` needs from it. | The `bun:test` runner's reporter and its way to run a file are private to that module. |
 | `src/jsc/bindings/ZigGlobalObject.cpp` | In `GlobalObject::moduleLoaderCreateImportMetaProperties` (`function_definition`), hand the freshly created `import.meta` to an `extern "C"` callback after upstream's module-graph setup and before returning it. | JSC caches whatever that hook returns as the module's `import.meta` and exposes no public getter for it afterwards, so this is the only point at which an embedder can attach its own properties to a module's real `import.meta`. All three Bun method tables (and Bake, via `INHERIT_HOOK_METHOD`) route to this one body. |
 | `src/jsc/bindings/ModuleLoader.cpp` | After `fetchESMSourceCodeAsync` (`function_definition`), add `fetchESMSourceCodeOfHost`, which has the source that a host gives transpiled, as if a plugin's `onLoad` had returned it. | `fetchESMSourceCode` is private to that file. Going through a plugin takes two calls into script for each module, and the resolver. |
+| `src/jsc/bindings/BunPlugin.cpp` | After `Bun.plugin.clearAll()` has removed the plugins, call `rbunRestoreModuleHooks` to add the host's again. | The modules that Rust declares, and its resolvers and loaders, are reached through two such plugins. Script that clears its own plugins must not take those along. |
 | `src/jsc/bindings/MimallocOverrideDarwin.cpp` | Make `BUN_CALLED_FROM_EXECUTABLE` false. | The executable replaces `malloc` and `free` for the whole process. A library must leave the allocator of its host alone. |
 | `files/src/runtime/embed.rs` (new) | The half of the `bun_embed_*` functions that is about the VM: process init, per-thread VM creation (holding the JSC API lock), the event loop (tick, wait, wake up from another thread), error reporting, module sources and resolution, the `import.meta` callback, eval, the native `bun:test` VM, one-shot programs, and the internal `Bun.WebView` child mode. | The surface `rbun::ffi` links against. |
 | `files/src/runtime/cli/test_command_embed.rs` (new) | Creates the reporter, runs one file, returns its counters. | See `test_command.rs` above. |
@@ -58,5 +59,5 @@ bunx codemod jssg test -l cpp  ./codemod.ts ./@fixtures-cpp
 
 Rust fixtures: `runtime-lib` (crate root), `test-command` (the mount of
 `test_command_embed.rs`), and `idempotent` (an already patched input must come out
-unchanged). C++ fixtures: `import-meta` (the hook), `darwin-allocator`, and
+unchanged). C++ fixtures: `import-meta` (the hook), `module-loader`, `plugin-clear`, `darwin-allocator`, and
 `idempotent`.

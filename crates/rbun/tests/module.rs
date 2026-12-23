@@ -735,3 +735,53 @@ fn errors_in_a_plain_module_say_where() {
         assert!(stack.contains("plain_where.js:4:"), "{stack}");
     })
 }
+
+/// `Bun.plugin.clearAll()` is for the plugins of script, not for those through
+/// which Bun asks Rust for modules.
+#[test]
+fn clearing_plugins_keeps_declared_modules() {
+    test_with(|ctx| {
+        Module::declare(ctx, "after-clear", "export const answer = 42;").unwrap();
+        ctx.eval::<(), _>("Bun.plugin.clearAll(); Bun.plugin.clearAll()").unwrap();
+        let namespace: Object = Module::import(&ctx, "after-clear").unwrap().finish().catch(&ctx).unwrap();
+        assert_eq!(namespace.get::<_, i32>("answer").unwrap(), 42);
+        Module::declare_def::<RustModule, _>(ctx, "def-after-clear").unwrap();
+        let answer: StdString = ctx
+            .eval::<Promise, _>("import('def-after-clear').then((module) => module.hello)")
+            .unwrap()
+            .finish()
+            .catch(&ctx)
+            .unwrap();
+        assert_eq!(answer, "world");
+    });
+}
+
+struct RedeclaringModule;
+
+impl ModuleDef for RedeclaringModule {
+    fn declare(define: &Declarations) -> rbun::Result<()> {
+        define.declare("version")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rbun::Result<()> {
+        Module::declare(*ctx, "redeclares-itself", "export const version = 2;")?;
+        exports.export("version", 1)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_definition_can_declare_its_name_anew() {
+    test_with(|ctx| {
+        Module::declare_def::<RedeclaringModule, _>(ctx, "redeclares-itself").unwrap();
+        let version = |ctx: Ctx| -> i32 {
+            let namespace: Object = Module::import(&ctx, "redeclares-itself").unwrap().finish().catch(&ctx).unwrap();
+            namespace.get("version").unwrap()
+        };
+        assert_eq!(version(ctx), 1);
+        // Once Bun loads the name again, it gets the declaration that the definition made.
+        ctx.eval::<(), _>("delete process.getBuiltinModule('module').createRequire('/x.js').cache['rbun:redeclares-itself']").catch(&ctx).unwrap();
+        assert_eq!(version(ctx), 2);
+    });
+}

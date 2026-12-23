@@ -45,14 +45,17 @@ where
 pub struct JsIterator<'js, T = Value<'js>> {
     iterator: Object<'js>,
     next: Function<'js>,
+    /// No more items: the iterator of script is finished, or an item failed.
     done: bool,
+    /// The iterator of script is finished, so there is nothing to close.
+    finished: bool,
     item: PhantomData<T>,
 }
 
 impl<'js, T> JsIterator<'js, T> {
     /// Convert the items to another type.
     pub fn typed<U: FromJs<'js>>(self) -> JsIterator<'js, U> {
-        JsIterator { iterator: self.iterator, next: self.next, done: self.done, item: PhantomData }
+        JsIterator { iterator: self.iterator, next: self.next, done: self.done, finished: self.finished, item: PhantomData }
     }
 
     pub fn as_object(&self) -> &Object<'js> {
@@ -63,7 +66,7 @@ impl<'js, T> JsIterator<'js, T> {
     /// `for…of` loop does: a generator runs its `finally` blocks. Dropping the
     /// iterator does not, because that must not run script.
     pub fn close(self) -> Result<()> {
-        if self.done {
+        if self.finished {
             return Ok(());
         }
         match self.iterator.get::<_, Option<Function<'js>>>("return")? {
@@ -84,7 +87,7 @@ impl<'js, T: FromJs<'js>> FromJs<'js> for JsIterator<'js, T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         let iterator: Object<'js> = ctx.helper("getIterator")?.call((value,))?;
         let next = iterator.get("next")?;
-        Ok(JsIterator { iterator, next, done: false, item: PhantomData })
+        Ok(JsIterator { iterator, next, done: false, finished: false, item: PhantomData })
     }
 }
 
@@ -95,7 +98,9 @@ impl<'js, T: FromJs<'js>> Iterator for JsIterator<'js, T> {
         if self.done {
             return None;
         }
-        let item = self.step().and_then(|item| item.map(|item| item.get()).transpose()).transpose();
+        let step = self.step();
+        self.finished = !matches!(step, Ok(Some(_)));
+        let item = step.and_then(|item| item.map(|item| item.get()).transpose()).transpose();
         self.done = !matches!(item, Some(Ok(_)));
         item
     }

@@ -214,3 +214,16 @@ fn generators_are_closed() {
         assert!(fails.next().is_none());
     })
 }
+
+#[test]
+fn closing_after_a_failed_conversion_finishes_the_generator() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.iterReleased = 0").unwrap();
+        let mut iter: JsIterator<i32> =
+            ctx.eval("(function*() { try { yield 'x'; } finally { iterReleased++; } })()").unwrap();
+        assert!(iter.next().unwrap().is_err());
+        assert!(iter.next().is_none());
+        iter.close().unwrap();
+        assert_eq!(ctx.eval::<i32, _>("iterReleased").unwrap(), 1);
+    });
+}
