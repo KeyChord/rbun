@@ -9,5 +9,5 @@ Use the `rbun` crate with its default `macro` feature to access
 
 ```toml
 [dependencies]
-rbun = "0.3.1"
+rbun = "0.4.0"
 ```
