@@ -618,3 +618,150 @@ fn errors_keep_their_identity() {
         assert!(text.starts_with("true") && text.contains("the disk is gone"), "{text}");
     })
 }
+
+/// A function that Rust calls again and again is called more directly. It has to take any
+/// arguments as before, too few and too many of them included.
+#[test]
+fn repeated_calls_with_any_number_of_arguments() {
+    fn call<'js>(function: &Function<'js>, numbers: &[i32]) -> StdString {
+        let mut arguments = rbun::function::Args::new(function.ctx().clone(), numbers.len());
+        arguments.push_args(numbers.iter().copied()).unwrap();
+        arguments.apply(function).unwrap()
+    }
+    test_with(|ctx| {
+        let count: Function = ctx.eval("(function (a, b, c) { return [arguments.length, a, b, c].join() })").unwrap();
+        let rest: Function = ctx.eval("((...all) => all.join())").unwrap();
+        let default: Function = ctx.eval("((a, b = a + 1) => a + b)").unwrap();
+        for _ in 0..200 {
+            assert_eq!(call(&count, &[]), "0,,,");
+            assert_eq!(call(&count, &[1]), "1,1,,");
+            assert_eq!(call(&count, &[1, 2, 3]), "3,1,2,3");
+            assert_eq!(call(&count, &[1, 2, 3, 4, 5, 6]), "6,1,2,3");
+            assert_eq!(call(&count, &[1, 2, 3, 4, 5, 6, 7, 8]), "8,1,2,3");
+            assert_eq!(call(&rest, &[1, 2, 3, 4, 5, 6, 7, 8]), "1,2,3,4,5,6,7,8");
+            assert_eq!(call(&rest, &[]), "");
+            assert_eq!(default.call::<_, i32>((1,)).unwrap(), 3);
+            assert_eq!(default.call::<_, i32>((1, 5)).unwrap(), 6);
+        }
+    })
+}
+
+/// More functions than there are links, of every kind, with collections in between.
+#[test]
+fn repeated_calls_of_many_functions() {
+    test_with(|ctx| {
+        let sources = [
+            "((n) => n + 1)",
+            "(function (n) { return (this === undefined || this === globalThis ? 0 : 100) + n + 1 })",
+            "(function (n) { 'use strict'; return this === undefined ? n + 1 : 0 })",
+            "((n) => n + 1).bind(null)",
+            "new Proxy((n) => n + 1, {})",
+            "Math.max.bind(null, 1)",
+            "((n) => { let sum = 1; for (let i = 0; i < 100; i++) sum += i % 2 ? 1 : -1; return n + sum })",
+            "(() => { let by = 1; return (n) => n + by })()",
+            "({ add(n) { return n + 1 } }).add",
+            "eval('(n) => n + 1')",
+            "new Function('n', 'return n + 1')",
+        ];
+        let functions: Vec<Function> = sources.iter().map(|source| ctx.eval(*source).unwrap()).collect();
+        for round in 0..30 {
+            for (function, source) in functions.iter().zip(sources) {
+                for n in 1..6 {
+                    let expected = if source.starts_with("Math") { n } else { n + 1 };
+                    assert_eq!(function.call::<_, i32>((n,)).unwrap(), expected, "{source}");
+                }
+            }
+            if round % 10 == 5 {
+                ctx.run_gc();
+            }
+        }
+        // Not a function that can be called without `new`, and one that says it is an error.
+        let class: Function = ctx.eval("(class {})").unwrap();
+        for _ in 0..4 {
+            assert!(message(&ctx, class.call(())).contains("TypeError"));
+        }
+    })
+}
+
+/// A throw leaves nothing behind for the calls that follow.
+#[test]
+fn repeated_calls_that_throw() {
+    test_with(|ctx| {
+        let odd: Function = ctx.eval("((n) => { if (n % 2) throw new RangeError('odd ' + n); return n })").unwrap();
+        for n in 0..100 {
+            let result = odd.call::<_, i32>((n,));
+            if n % 2 == 0 {
+                assert_eq!(result.unwrap(), n);
+            } else {
+                assert!(message(&ctx, result.map(|_| Value::new_undefined(ctx))).contains(&format!("odd {n}")));
+            }
+        }
+    })
+}
+
+/// Script calls Rust, which calls script: jobs wait until the outermost call returns.
+#[test]
+fn jobs_run_after_the_outermost_call() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.log = []; globalThis.job = (name) => { Promise.resolve().then(() => log.push(name)) }").unwrap();
+        let inner: Function = ctx.eval("(() => { job('inner'); return log.length })").unwrap();
+        let quiet: Function = ctx.eval("(() => log.length)").unwrap();
+        let saved = inner.clone();
+        ctx.globals()
+            .set("through_rust", Func::from(move |f: Function<'_>| -> rbun::Result<i32> { f.call::<_, i32>(()) }))
+            .unwrap();
+        let outer: Function = ctx.eval("((f) => { job('outer'); const before = [through_rust(f), through_rust(() => 0), log.length]; job('end'); return before.join() })").unwrap();
+        for _ in 0..20 {
+            ctx.eval::<(), _>("log.length = 0").unwrap();
+            assert_eq!(outer.call::<_, StdString>((saved.clone(),)).unwrap(), "0,0,0");
+            // Every job has run by the time the call returns to Rust.
+            assert_eq!(quiet.call::<_, i32>(()).unwrap(), 3);
+            assert_eq!(ctx.eval::<StdString, _>("log.join()").unwrap(), "outer,inner,end");
+        }
+        // And without a job in between, one that comes later still runs.
+        for n in 0..5 {
+            ctx.eval::<(), _>("log.length = 0").unwrap();
+            assert_eq!(quiet.call::<_, i32>(()).unwrap(), 0, "{n}");
+            assert_eq!(inner.call::<_, i32>(()).unwrap(), 0);
+            assert_eq!(quiet.call::<_, i32>(()).unwrap(), 1);
+        }
+    })
+}
+
+/// `process.nextTick` is not a job of the engine, and a context that `enterWith` sets
+/// ends with the call.
+#[test]
+fn ticks_and_async_contexts_after_a_call() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.ticks = 0; globalThis.storage = new (process.getBuiltinModule('node:async_hooks').AsyncLocalStorage)()").unwrap();
+        let tick: Function = ctx.eval("(() => { process.nextTick(() => { ticks++ }) })").unwrap();
+        let ticks: Function = ctx.eval("(() => ticks)").unwrap();
+        for n in 0..10 {
+            assert_eq!(ticks.call::<_, i32>(()).unwrap(), n);
+            tick.call::<_, ()>(()).unwrap();
+        }
+        let enter: Function = ctx.eval("((value) => { storage.enterWith(value); return storage.getStore() })").unwrap();
+        let store: Function = ctx.eval("(() => storage.getStore() ?? -1)").unwrap();
+        for n in 0..5 {
+            assert_eq!(store.call::<_, i32>(()).unwrap(), -1);
+            assert_eq!(enter.call::<_, i32>((n,)).unwrap(), n);
+            assert_eq!(store.call::<_, i32>(()).unwrap(), -1);
+        }
+    })
+}
+
+/// A `WeakRef` keeps its target only until the call is over.
+#[test]
+fn weak_references_after_a_call() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>("globalThis.weak = []").unwrap();
+        let make: Function = ctx.eval("(() => { weak.push(new WeakRef({ big: new Array(100).fill(1) })) })").unwrap();
+        for _ in 0..50 {
+            make.call::<_, ()>(()).unwrap();
+        }
+        ctx.run_gc();
+        let alive: i32 = ctx.eval("weak.filter((it) => it.deref() !== undefined).length").unwrap();
+        // The collector is conservative about what is on the stack.
+        assert!(alive < 10, "{alive} are alive");
+    })
+}

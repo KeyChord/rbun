@@ -124,22 +124,27 @@ impl<'js> Value<'js> {
         Value { ctx, handle: Handle::immediate(bits) }
     }
 
+    #[inline]
     pub fn new_undefined(ctx: Ctx<'js>) -> Self {
         Value::immediate(ctx, encoding::UNDEFINED)
     }
 
+    #[inline]
     pub fn new_null(ctx: Ctx<'js>) -> Self {
         Value::immediate(ctx, encoding::NULL)
     }
 
+    #[inline]
     pub fn new_bool(ctx: Ctx<'js>, value: bool) -> Self {
         Value::immediate(ctx, if value { encoding::TRUE } else { encoding::FALSE })
     }
 
+    #[inline]
     pub fn new_int(ctx: Ctx<'js>, value: i32) -> Self {
         Value::immediate(ctx, encoding::encode_int32(value))
     }
 
+    #[inline]
     pub fn new_number(ctx: Ctx<'js>, value: f64) -> Self {
         Value::immediate(ctx, encoding::encode_number(value))
     }
@@ -148,6 +153,7 @@ impl<'js> Value<'js> {
         BigInt::from_i64(ctx, value).map(BigInt::into_value)
     }
 
+    #[inline]
     pub fn ctx(&self) -> &Ctx<'js> {
         &self.ctx
     }
@@ -198,26 +204,33 @@ impl<'js> Value<'js> {
         self.type_of().as_str()
     }
 
+    #[inline]
     pub fn is_undefined(&self) -> bool {
         self.raw() == encoding::UNDEFINED
     }
+    #[inline]
     pub fn is_null(&self) -> bool {
         self.raw() == encoding::NULL
     }
+    #[inline]
     pub fn is_undefined_or_null(&self) -> bool {
         matches!(self.raw(), encoding::UNDEFINED | encoding::NULL)
     }
+    #[inline]
     pub fn is_bool(&self) -> bool {
         self.as_bool().is_some()
     }
+    #[inline]
     pub fn is_number(&self) -> bool {
         encoding::is_number(self.raw())
     }
     /// Whether this is a number that JavaScriptCore stores as a 32-bit integer.
     /// [`as_int`](Self::as_int) also takes others with the value of one.
+    #[inline]
     pub fn is_int(&self) -> bool {
         encoding::is_int32(self.raw())
     }
+    #[inline]
     pub fn is_float(&self) -> bool {
         self.is_number() && !self.is_int()
     }
@@ -225,6 +238,7 @@ impl<'js> Value<'js> {
         self.kind() & kind::DATE != 0
     }
 
+    #[inline]
     pub fn as_bool(&self) -> Option<bool> {
         match self.raw() {
             encoding::TRUE => Some(true),
@@ -233,12 +247,14 @@ impl<'js> Value<'js> {
         }
     }
 
+    #[inline]
     pub fn as_number(&self) -> Option<f64> {
         let raw = self.raw();
         encoding::is_number(raw).then(|| encoding::number(raw))
     }
 
     /// A number that is a 32-bit integer.
+    #[inline]
     pub fn as_int(&self) -> Option<i32> {
         let number = self.as_number()?;
         let int = number as i32;
@@ -357,17 +373,21 @@ pub(crate) fn raw_values(values: &[Value<'_>]) -> SmallVec<[RawValue; 8]> {
 macro_rules! value_types {
     ($($(#[$doc:meta])* $t:ident($inner:ident) $name:literal, $kind:expr, $is:ident $as:ident $into:ident $try_into:ident;)*) => {
         impl<'js> Value<'js> {$(
+            #[inline]
             pub fn $is(&self) -> bool {
                 self.kind() & $kind != 0
             }
+            #[inline]
             pub fn $as(&self) -> Option<&$t<'js>> {
                 // SAFETY: the types are transparent wrappers around a `Value`,
                 // and it is of the right kind.
                 self.$is().then(|| unsafe { &*core::ptr::from_ref(self).cast::<$t<'js>>() })
             }
+            #[inline]
             pub fn $into(self) -> Option<$t<'js>> {
                 self.$try_into().ok()
             }
+            #[inline]
             pub fn $try_into(self) -> core::result::Result<$t<'js>, Self> {
                 if self.$is() { Ok($t::wrap(self)) } else { Err(self) }
             }
@@ -421,16 +441,19 @@ macro_rules! value_types {
                 }
             }
             impl<'js> IntoJs<'js> for $t<'js> {
+                #[inline]
                 fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
                     Ok(self.into_value())
                 }
             }
             impl<'js> IntoJs<'js> for &$t<'js> {
+                #[inline]
                 fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
                     Ok(self.as_value().clone())
                 }
             }
             impl<'js> FromJs<'js> for $t<'js> {
+                #[inline]
                 fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
                     $t::from_value(value)
                 }
@@ -889,21 +912,25 @@ pub trait FromJs<'js>: Sized {
 }
 
 impl<'js> IntoJs<'js> for Value<'js> {
+    #[inline]
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self)
     }
 }
 impl<'js> IntoJs<'js> for &Value<'js> {
+    #[inline]
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self.clone())
     }
 }
 impl<'js> IntoJs<'js> for () {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(Value::new_undefined(*ctx))
     }
 }
 impl<'js> IntoJs<'js> for bool {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(Value::new_bool(*ctx, self))
     }
@@ -912,6 +939,7 @@ impl<'js> IntoJs<'js> for bool {
 macro_rules! into_js_number {
     ($($t:ty)*) => {$(
         impl<'js> IntoJs<'js> for $t {
+            #[inline]
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
                 Ok(Value::new_number(*ctx, self.into()))
             }
@@ -923,6 +951,7 @@ into_js_number!(f64 f32 u32);
 macro_rules! into_js_small_int {
     ($($t:ty)*) => {$(
         impl<'js> IntoJs<'js> for $t {
+            #[inline]
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
                 Ok(Value::new_int(*ctx, self.into()))
             }
@@ -937,6 +966,9 @@ macro_rules! into_js_big_int {
         /// otherwise a `BigInt`.
         impl<'js> IntoJs<'js> for $t {
             fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                if let Ok(int) = i32::try_from(self) {
+                    return Ok(Value::new_int(*ctx, int));
+                }
                 const MAX_SAFE: i128 = (1 << 53) - 1;
                 if (self as i128).abs() <= MAX_SAFE {
                     Ok(Value::new_number(*ctx, self as f64))
@@ -955,67 +987,80 @@ into_js_big_int! {
 }
 
 impl<'js> IntoJs<'js> for &str {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(self)
     }
 }
 impl<'js> IntoJs<'js> for std::string::String {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(&self)
     }
 }
 impl<'js> IntoJs<'js> for &std::string::String {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(self)
     }
 }
 impl<'js> IntoJs<'js> for std::borrow::Cow<'_, str> {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(&self)
     }
 }
 impl<'js> IntoJs<'js> for &core::ffi::CStr {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(&self.to_string_lossy())
     }
 }
 impl<'js> IntoJs<'js> for std::ffi::CString {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         self.as_c_str().into_js(ctx)
     }
 }
 impl<'js> IntoJs<'js> for char {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         ctx.string(self.encode_utf8(&mut [0; 4]))
     }
 }
 impl<'js, T: IntoJs<'js>> IntoJs<'js> for Result<T> {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         self.and_then(|value| value.into_js(ctx))
     }
 }
 impl<'js, T: IntoJs<'js>> IntoJs<'js> for Option<T> {
+    #[inline]
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         self.map_or_else(|| Ok(Value::new_undefined(*ctx)), |value| value.into_js(ctx))
     }
 }
 
 impl<'js> FromJs<'js> for Value<'js> {
+    #[inline]
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(value)
     }
 }
 impl<'js> FromJs<'js> for () {
+    #[inline]
     fn from_js(_ctx: &Ctx<'js>, _value: Value<'js>) -> Result<Self> {
         Ok(())
     }
 }
 impl<'js> FromJs<'js> for bool {
+    #[inline]
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         value.as_bool().ok_or_else(|| Error::new_from_js(value.type_name(), "bool"))
     }
 }
 impl<'js> FromJs<'js> for f64 {
+    #[inline]
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         if let Some(number) = value.as_number() {
             return Ok(number);
@@ -1024,13 +1069,26 @@ impl<'js> FromJs<'js> for f64 {
     }
 }
 impl<'js> FromJs<'js> for f32 {
+    #[inline]
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         f64::from_js(ctx, value).map(|number| number as f32)
     }
 }
 
 /// A number or `BigInt` as an integer, without rounding or wrapping.
-fn integer_from_js<T: TryFrom<i128>>(value: &Value<'_>, to: &'static str) -> Result<T> {
+#[inline]
+fn integer_from_js<T: TryFrom<i32> + TryFrom<i128>>(value: &Value<'_>, to: &'static str) -> Result<T> {
+    let raw = value.raw();
+    if encoding::is_int32(raw)
+        && let Ok(integer) = T::try_from(raw as u32 as i32)
+    {
+        return Ok(integer);
+    }
+    any_integer_from_js(value, to)
+}
+
+#[inline(never)]
+fn any_integer_from_js<T: TryFrom<i128>>(value: &Value<'_>, to: &'static str) -> Result<T> {
     let message = if let Some(number) = value.as_number() {
         // Saturates, which the comparison notices.
         let integer = number as i128;
@@ -1055,6 +1113,7 @@ fn integer_from_js<T: TryFrom<i128>>(value: &Value<'_>, to: &'static str) -> Res
 macro_rules! from_js_int {
     ($($t:ty)*) => {$(
         impl<'js> FromJs<'js> for $t {
+            #[inline]
             fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
                 integer_from_js(&value, stringify!($t))
             }
@@ -1064,6 +1123,7 @@ macro_rules! from_js_int {
 from_js_int!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize);
 
 impl<'js> FromJs<'js> for std::string::String {
+    #[inline]
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         String::from_value(value)?.to_string()
     }
@@ -1080,12 +1140,14 @@ impl<'js> FromJs<'js> for char {
 }
 /// The outcome of the conversion, so that a function can deal with a failure.
 impl<'js, T: FromJs<'js>> FromJs<'js> for Result<T> {
+    #[inline]
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(T::from_js(ctx, value))
     }
 }
 /// `None` for `undefined` and `null`.
 impl<'js, T: FromJs<'js>> FromJs<'js> for Option<T> {
+    #[inline]
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         if value.is_undefined_or_null() { Ok(None) } else { T::from_js(ctx, value).map(Some) }
     }

@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use crate::async_rt::{BusyRounds, Wait, Waiting};
 use crate::error::{Error, ErrorKind, Result};
-use crate::ffi::{self, BunEmbedBytes, RawGlobal, RawValue};
+use crate::ffi::{self, RawGlobal, RawValue};
 use crate::function::Function;
-use crate::heap::encoding;
+use crate::heap::Handle;
 use crate::module::Module;
 use crate::runtime::{JsLifetime, RuntimeInner, UserDataGuard};
 use crate::utils::file_url;
@@ -94,6 +94,11 @@ impl<'js> Ctx<'js> {
         self.inner.global
     }
 
+    #[inline]
+    pub(crate) fn host(&self) -> &'static ffi::Host {
+        self.inner.host
+    }
+
     /// The directory that modules resolve from.
     pub fn cwd(&self) -> &'js Path {
         &self.inner.cwd
@@ -125,6 +130,9 @@ impl<'js> Ctx<'js> {
     /// [`Self::check_value`] for a call or a script, after which the microtasks
     /// run, as they do when Bun calls back into script. In a host function they
     /// have to wait until the script that called it is done.
+    ///
+    /// `call` is one of the functions that set [`ffi::Host::needs_checkpoint`].
+    #[inline]
     pub(crate) fn check_script(&self, call: impl FnOnce(&mut RawValue) -> RawValue) -> Result<Value<'js>> {
         if self.inner.depth.get() != 0 {
             return self.check_value(call);
@@ -133,6 +141,18 @@ impl<'js> Ctx<'js> {
         self.inner.heap.free_dead();
         let mut exception = 0;
         let raw = call(&mut exception);
+        // Most calls leave nothing behind.
+        if exception == 0 && !self.host().needs_checkpoint.get() {
+            // SAFETY: the value that the call returned just now.
+            let result = unsafe { Value::from_raw(*self, raw) };
+            self.resume_panic();
+            return Ok(result);
+        }
+        self.finish_script(raw, exception)
+    }
+
+    #[inline(never)]
+    fn finish_script(&self, raw: RawValue, exception: RawValue) -> Result<Value<'js>> {
         // SAFETY: both come from the call.
         let (result, thrown) = unsafe {
             (Value::from_raw(*self, raw), (exception != 0).then(|| Value::from_raw(*self, exception)))
@@ -183,7 +203,7 @@ impl<'js> Ctx<'js> {
         let source = core::str::from_utf8(source.as_ref())?;
         // SAFETY: a live context. The call copies both strings.
         let value = self.check_script(|exception| unsafe {
-            ffi::bun_embed_evaluate(self.global(), source.as_ptr(), source.len(), source_url.as_ptr(), source_url.len(), exception)
+            ffi::bun_embed_evaluate(self.host(), source.as_ptr(), source.len(), source_url.as_ptr(), source_url.len(), exception)
         })?;
         V::from_js(self, value)
     }
@@ -519,7 +539,7 @@ impl<'js> Ctx<'js> {
         R: IntoJs<'js>,
         S: IntoJs<'js>,
     {
-        let json: Value<'js> = self.helper("stringify").call((value, replacer, space))?;
+        let json: Value<'js> = self.helper("stringify")?.call((value, replacer, space))?;
         Ok(json.into_string())
     }
 
@@ -614,44 +634,59 @@ impl<'js> Ctx<'js> {
         Ok(atom)
     }
 
-    /// A function that the bootstrap script made.
-    pub(crate) fn helper(&self, name: &'static str) -> Function<'js> {
-        Function(Object(self.helper_value(name)))
+    /// Call `use_key` with the bits of what [`Self::intern`] returns, for a key that is
+    /// only used for one call into JavaScriptCore. That call keeps it alive itself.
+    #[inline]
+    pub(crate) fn with_interned<R>(&self, name: &str, use_key: impl FnOnce(RawValue) -> R) -> Result<R> {
+        let known = self.inner.atoms.borrow().get(name).map(Handle::raw);
+        match known {
+            Some(raw) => Ok(use_key(raw)),
+            None => self.intern(name).map(|key| use_key(key.raw())),
+        }
+    }
+
+    /// One of the [`HELPERS`].
+    pub(crate) fn helper(&self, name: &'static str) -> Result<Function<'js>> {
+        if let Some(helper) = self.kept(name) {
+            return Ok(Function(Object(helper)));
+        }
+        let url = file_url(&self.inner.cwd.join(HOST_SCRIPT));
+        let make: Function<'js> = self.eval_with_source_url(HELPERS, &url)?;
+        let evict = Function::new_named(*self, "evict", |ctx: Ctx<'js>, name: String| ctx.evict_module(&name))?;
+        let stringify = self.check_value(|exception| {
+            // SAFETY: a live context.
+            unsafe { ffi::bun_embed_json_stringify_function(self.global(), exception) }
+        })?;
+        let helpers: Object<'js> = make.call((Symbol::iterator(*self), evict))?;
+        self.keep("stringify", stringify);
+        for name in ["import", "importOnce", "getIterator", "makeIterable"] {
+            self.keep(name, helpers.get(name)?);
+        }
+        Ok(Function(Object(self.kept(name).unwrap_or_else(|| panic!("there is no helper `{name}`")))))
     }
 
     /// `Symbol[name]`.
     pub(crate) fn well_known_symbol(&self, name: &'static str) -> Symbol<'js> {
-        Symbol(self.helper_value(name))
+        Symbol(self.kept(name).unwrap_or_else(|| {
+            // SAFETY: a live context. The call reads the name, and returns a new handle.
+            let symbol = unsafe {
+                Value::from_raw(*self, ffi::bun_embed_symbol_well_known(self.global(), name.as_ptr(), name.len()))
+            };
+            assert!(symbol.is_symbol(), "there is no `Symbol.{name}`");
+            self.keep(name, symbol.clone());
+            symbol
+        }))
     }
 
-    fn helper_value(&self, name: &'static str) -> Value<'js> {
-        let helpers = self.inner.helpers.borrow();
-        let handle = helpers.get(name).unwrap_or_else(|| panic!("the bootstrap script made no `{name}`"));
+    fn kept(&self, name: &'static str) -> Option<Value<'js>> {
+        let raw = self.inner.helpers.borrow().get(name).map(Handle::raw)?;
         // SAFETY: the table keeps it alive.
-        unsafe { Value::from_raw(*self, handle.raw()) }
+        Some(unsafe { Value::from_raw(*self, raw) })
     }
 
-    /// Set up what needs script: resolving modules through Rust, and a few
-    /// operations that JavaScriptCore has no API for.
-    pub(crate) fn bootstrap(&self) -> Result<()> {
-        let url = file_url(&self.inner.cwd.join(HOST_SCRIPT));
-        let install: Function<'js> = self.eval_with_source_url(BOOTSTRAP, &url)?;
-        let resolve = Function::new_named(*self, "resolve", crate::module::host_resolve)?;
-        let load = Function::new_named(*self, "load", crate::module::host_load)?;
-        let evict = Function::new_named(*self, "evict", |ctx: Ctx<'js>, name: String| ctx.evict_module(&name))?;
-        let helpers: Object<'js> = install.call((resolve, load, evict))?;
-        for name in HELPERS {
-            let helper: Value<'js> = helpers.get(*name)?;
-            debug_assert!(encoding::is_cell(helper.raw()), "the bootstrap script made no `{name}`");
-            self.inner.helpers.borrow_mut().insert(name, helper.into_handle());
-        }
-        Ok(())
+    fn keep(&self, name: &'static str, value: Value<'js>) {
+        self.inner.helpers.borrow_mut().insert(name, value.into_handle());
     }
-}
-
-/// Bytes as the C ABI takes them, for a specifier.
-pub(crate) fn specifier_bytes(specifier: &str) -> BunEmbedBytes {
-    BunEmbedBytes::new(specifier.as_bytes())
 }
 
 /// A `transmute` between two types that are the same but for their lifetimes,
@@ -666,73 +701,28 @@ pub(crate) unsafe fn change_lifetime<A, B>(value: A) -> B {
     unsafe { core::mem::transmute_copy(&*value) }
 }
 
-/// The name of the bootstrap script, from which `import()` in Rust resolves.
+/// The name of the script with the helpers, from which `import()` in Rust resolves.
 const HOST_SCRIPT: &str = "[rbun-host].js";
 
-const HELPERS: &[&str] = &[
-    "import",
-    "importOnce",
-    "stringify",
-    "getIterator",
-    "makeIterable",
-    "asyncIterator",
-    "hasInstance",
-    "isConcatSpreadable",
-    "iterator",
-    "match",
-    "matchAll",
-    "replace",
-    "search",
-    "species",
-    "split",
-    "toPrimitive",
-    "toStringTag",
-    "unscopables",
-];
-
-/// Evaluates to a function that takes the parts of the module loader in `module.rs`
-/// and returns the [`HELPERS`]. It takes what it needs from the
-/// globals now, so that a script that changes them later does not matter.
-const BOOTSTRAP: &str = r#""use strict";
-((resolve, load, evict) => {
-  // What Bun calls the importer: "" for an import made from Rust.
-  const importerName = (importer) => {
-    if (!importer || /\[rbun-(host|eval(-\d+)?)\]\.js$/.test(importer)) return "";
-    return importer.startsWith("rbun:") ? importer.slice(5) : importer;
-  };
-  const onResolve = ({ path, importer }) => {
-    const resolved = resolve(importerName(importer), path);
-    return resolved === undefined ? undefined : { path: resolved, namespace: "rbun" };
-  };
-  Bun.plugin({
-    name: "rbun",
-    setup(build) {
-      build.onResolve({ filter: /.*/ }, onResolve);
-      build.onResolve({ filter: /.*/, namespace: "rbun" }, onResolve);
-      build.onLoad({ filter: /.*/, namespace: "rbun" }, ({ path }) => load(path));
-    },
-  });
-  const { iterator } = Symbol;
-  const helpers = {
-    import: (specifier) => import(specifier),
-    importOnce: async (specifier) => {
-      try {
-        return await import(specifier);
-      } finally {
-        evict(specifier);
-      }
-    },
-    stringify: JSON.stringify,
-    getIterator: (value) => {
-      const method = value?.[iterator];
-      if (typeof method === "function") return method.call(value);
-      if (typeof value?.next === "function") return value;
-      throw new TypeError("the value is not iterable");
-    },
-    makeIterable: (next) => ({ next, [iterator]() { return this; } }),
-  };
-  for (const name of ["asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace",
-    "search", "species", "split", "toPrimitive", "toStringTag", "unscopables"]) helpers[name] = Symbol[name];
-  return helpers;
-})
+/// Evaluates to a function that returns operations that JavaScriptCore has no API for.
+/// Most programs need none, so it is compiled when the first of them is used. Script may
+/// have changed the globals by then, so this uses none but for the errors it throws.
+const HELPERS: &str = r#""use strict";
+((iterator, evict) => ({
+  import: (specifier) => import(specifier),
+  importOnce: async (specifier) => {
+    try {
+      return await import(specifier);
+    } finally {
+      evict(specifier);
+    }
+  },
+  getIterator: (value) => {
+    const method = value?.[iterator];
+    if (typeof method === "function") return method.call(value);
+    if (typeof value?.next === "function") return value;
+    throw new TypeError("the value is not iterable");
+  },
+  makeIterable: (next) => ({ next, [iterator]() { return this; } }),
+}))
 "#;

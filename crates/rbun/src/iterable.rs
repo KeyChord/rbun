@@ -36,7 +36,7 @@ where
             }
             Ok(result)
         });
-        ctx.helper("makeIterable").call((Function::new_named(*ctx, "next", next)?,))
+        ctx.helper("makeIterable")?.call((Function::new_named(*ctx, "next", next)?,))
     }
 }
 
@@ -82,7 +82,7 @@ impl<'js, T> JsIterator<'js, T> {
 
 impl<'js, T: FromJs<'js>> FromJs<'js> for JsIterator<'js, T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let iterator: Object<'js> = ctx.helper("getIterator").call((value,))?;
+        let iterator: Object<'js> = ctx.helper("getIterator")?.call((value,))?;
         let next = iterator.get("next")?;
         Ok(JsIterator { iterator, next, done: false, item: PhantomData })
     }

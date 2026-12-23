@@ -337,3 +337,25 @@ fn finish_process_inside_a_host_function() {
         });
     })
 }
+
+/// Some of what Rust offers is made by script, when it is used first.
+#[test]
+fn script_cannot_change_what_rust_uses() {
+    test_with(|ctx| {
+        ctx.eval::<(), _>(
+            "globalThis.original = Symbol.iterator;
+            JSON.stringify = () => 'changed';
+            globalThis.JSON = { stringify: () => 'changed' };
+            globalThis.Symbol = { iterator: 'changed' };",
+        )
+        .unwrap();
+        let json = ctx.json_stringify_replacer_space(vec![1, 2], (), 1).unwrap().unwrap();
+        assert_eq!(json.to_string().unwrap(), "[\n 1,\n 2\n]");
+        ctx.globals().set("symbol", rbun::Symbol::iterator(ctx)).unwrap();
+        assert!(ctx.eval::<bool, _>("symbol === original").unwrap());
+        let items: rbun::JsIterator<i32> = ctx.eval("[1, 2]").unwrap();
+        assert_eq!(items.map(Result::unwrap).collect::<Vec<_>>(), [1, 2]);
+        ctx.globals().set("items", rbun::Iterable::from([3, 4])).unwrap();
+        assert_eq!(ctx.eval::<Vec<i32>, _>("[...items]").unwrap(), [3, 4]);
+    });
+}

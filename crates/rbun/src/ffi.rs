@@ -12,11 +12,12 @@
 
 #![allow(non_snake_case)]
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_uint, c_void};
 
 /// The version of the `bun_embed_*` ABI these declarations describe. A runtime
 /// refuses to start with a library that reports another.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// The bits of a JavaScript value (`EncodedJSValue`, also the C API's
 /// `JSValueRef`). Never zero for a value, so zero stands for "none".
@@ -24,6 +25,16 @@ pub type RawValue = usize;
 
 /// The VM's global object, which is also the C API's `JSContextRef`.
 pub type RawGlobal = *mut c_void;
+
+/// What the library keeps for the calls that are made most. Only its first field is
+/// the host's to use.
+#[repr(C)]
+pub struct Host {
+    /// Whether a microtask checkpoint is due after a call into script that did not
+    /// throw.
+    pub needs_checkpoint: Cell<bool>,
+    _opaque: [u8; 0],
+}
 
 /// Bytes lent for one call.
 #[repr(C)]
@@ -168,6 +179,7 @@ unsafe extern "C" {
     pub fn bun_embed_init(exec_arguments: *const BunEmbedBytes, exec_argument_count: usize, install_crash_handler: bool);
     pub fn bun_embed_vm_create(options: *const BunEmbedVmOptions) -> *mut c_void;
     pub fn bun_embed_vm_global_object(vm: *mut c_void) -> RawGlobal;
+    pub fn bun_embed_host_create(global: RawGlobal) -> *mut Host;
     pub fn bun_embed_vm_run_eval(vm: *mut c_void, source: BunEmbedBytes) -> c_int;
     pub fn bun_embed_vm_finish_process(vm: *mut c_void) -> !;
     pub fn bun_embed_vm_delete_module_registry_entry(vm: *mut c_void, specifier: BunEmbedBytes);
@@ -205,7 +217,7 @@ unsafe extern "C" {
         drop: DropFn,
     ) -> RawValue;
     pub fn bun_embed_call(
-        global: RawGlobal,
+        host: *const Host,
         function: RawValue,
         this_value: RawValue,
         arguments: *const RawValue,
@@ -213,20 +225,40 @@ unsafe extern "C" {
         exception: *mut RawValue,
     ) -> RawValue;
     pub fn bun_embed_construct(
-        global: RawGlobal,
+        host: *const Host,
         constructor: RawValue,
         arguments: *const RawValue,
         argument_count: usize,
         exception: *mut RawValue,
     ) -> RawValue;
     pub fn bun_embed_evaluate(
-        global: RawGlobal,
+        host: *const Host,
         source: *const u8,
         source_length: usize,
         url: *const u8,
         url_length: usize,
         exception: *mut RawValue,
     ) -> RawValue;
+
+    // ─── Modules ───
+    pub fn bun_embed_module_set_hooks(
+        host: *const Host,
+        on_resolve: RawValue,
+        on_load: RawValue,
+        namespace: *const u8,
+        namespace_length: usize,
+    );
+    pub fn bun_embed_module_import(
+        host: *const Host,
+        key: *const u8,
+        key_length: usize,
+        contents: *const u8,
+        length: usize,
+        loader: u8,
+        namespace: *mut RawValue,
+        exception: *mut RawValue,
+    ) -> RawValue;
+    pub fn bun_embed_module_namespace(host: *const Host, key: *const u8, key_length: usize) -> RawValue;
 
     // ─── Instances ───
     pub fn bun_embed_instance_structure(global: RawGlobal, prototype: RawValue) -> RawValue;
@@ -249,11 +281,12 @@ unsafe extern "C" {
     ) -> bool;
     pub fn bun_embed_to_string(global: RawGlobal, value: RawValue, exception: *mut RawValue) -> RawValue;
     pub fn bun_embed_symbol_create(global: RawGlobal, description: *const u8, length: usize) -> RawValue;
+    pub fn bun_embed_symbol_well_known(global: RawGlobal, name: *const u8, length: usize) -> RawValue;
     pub fn bun_embed_symbol_description(global: RawGlobal, symbol: RawValue) -> RawValue;
 
     // ─── Properties ───
-    pub fn bun_embed_get(global: RawGlobal, object: RawValue, key: RawValue, exception: *mut RawValue) -> RawValue;
-    pub fn bun_embed_set(global: RawGlobal, object: RawValue, key: RawValue, value: RawValue, exception: *mut RawValue);
+    pub fn bun_embed_get(host: *const Host, object: RawValue, key: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_set(host: *const Host, object: RawValue, key: RawValue, value: RawValue, exception: *mut RawValue);
     pub fn bun_embed_define_value(
         global: RawGlobal,
         object: RawValue,
@@ -287,6 +320,7 @@ unsafe extern "C" {
     pub fn bun_embed_error_create(global: RawGlobal, kind: c_int, message: *const u8, length: usize) -> RawValue;
     pub fn bun_embed_json_parse(global: RawGlobal, text: *const u8, length: usize, exception: *mut RawValue) -> RawValue;
     pub fn bun_embed_json_stringify(global: RawGlobal, value: RawValue, exception: *mut RawValue) -> RawValue;
+    pub fn bun_embed_json_stringify_function(global: RawGlobal, exception: *mut RawValue) -> RawValue;
     pub fn bun_embed_buffer_bytes(value: RawValue, out: *mut BufferBytes);
 
     // ─── Promises ───

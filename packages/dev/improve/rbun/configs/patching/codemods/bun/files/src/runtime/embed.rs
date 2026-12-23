@@ -29,7 +29,7 @@ use crate::cli::test_command::{CommandLineReporter, embed as test_command};
 
 /// Increase it with every incompatible change to a `bun_embed_*` function or
 /// struct, together with `ABI_VERSION` in `crates/rbun/src/ffi.rs`.
-const ABI_VERSION: u32 = 2;
+const ABI_VERSION: u32 = 3;
 
 static PROCESS_INIT: Once = Once::new();
 static PROCESS_TEST_MODE: OnceLock<bool> = OnceLock::new();
@@ -483,6 +483,19 @@ pub(crate) unsafe extern "C" fn bun_embed_vm_tick(vm: *mut c_void) {
 pub(crate) unsafe extern "C" fn bun_embed_vm_drain_microtasks(vm: *mut c_void) {
     // SAFETY: the caller's contract.
     unsafe { vm_ref(vm) }.drain_microtasks();
+}
+
+/// Whether a microtask checkpoint has anything to do besides running microtasks. For
+/// `RbunEmbed.cpp`, which knows of those.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn Rbun__eventLoopOwesCheckpoint(vm: *mut c_void) -> bool {
+    // SAFETY: `RbunEmbed.cpp` has it from the global object of the VM.
+    let vm = unsafe { vm_ref(vm) };
+    let event_loop = vm.event_loop();
+    event_loop.deferred_tasks.may_have_unrun_tasks()
+        || vm.deferred_task_called_js.get()
+        || vm.has_pending_test_step.get()
+        || event_loop.uws_loop().has_quic()
 }
 
 /// Whether a timer, a socket or a task will still need the loop, or a turn of it has

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const dir = new URL("./", import.meta.url);
 const { rbun } = JSON.parse(await readFile(new URL("package.json", dir), "utf8"));
-const tag = `bun-embed-${rbun.bunRevision.slice(0, 12)}`;
+const tag = rbun.releaseTag;
 const asset = "libbun_embed-aarch64-apple-darwin.dylib";
 const base = `https://github.com/KeyChord/rbun/releases/download/${tag}`;
 

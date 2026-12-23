@@ -7,6 +7,7 @@ use core::fmt;
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
+use crate::ffi::RawValue;
 use crate::value::{FromJs, IntoJs, String as JsString, Symbol, Value};
 
 /// A property key.
@@ -60,7 +61,7 @@ impl<'js> Atom<'js> {
         }
     }
 
-    pub(crate) fn raw(&self) -> crate::ffi::RawValue {
+    pub(crate) fn raw(&self) -> RawValue {
         self.0.raw()
     }
     pub fn as_value(&self) -> &Value<'js> {
@@ -100,6 +101,17 @@ impl<'js> FromJs<'js> for Atom<'js> {
 /// What can be a property key.
 pub trait IntoAtom<'js> {
     fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>>;
+
+    /// Call `use_key` with the bits of the key, which are good for one call into
+    /// JavaScriptCore.
+    #[doc(hidden)]
+    #[inline]
+    fn with_raw_key<R>(self, ctx: &Ctx<'js>, use_key: impl FnOnce(RawValue) -> R) -> Result<R>
+    where
+        Self: Sized,
+    {
+        self.into_atom(ctx).map(|key| use_key(key.raw()))
+    }
 }
 
 macro_rules! into_atom {
@@ -121,13 +133,23 @@ into_atom! {
     &Symbol<'js>: this, _ctx => Ok(Atom(this.as_value().clone()));
     JsString<'js>: this, _ctx => Ok(Atom(this.into_value()));
     &JsString<'js>: this, _ctx => Ok(Atom(this.as_value().clone()));
-    &str: this, ctx => Atom::from_str(*ctx, this);
     std::string::String: this, ctx => Atom::from_str(*ctx, &this);
     &std::string::String: this, ctx => Atom::from_str(*ctx, this);
     std::borrow::Cow<'_, str>: this, ctx => Atom::from_str(*ctx, &this);
     &std::ffi::CStr: this, ctx => Atom::from_str(*ctx, &this.to_string_lossy());
     PredefinedAtom: this, ctx => Atom::from_predefined(*ctx, this);
     f64: this, ctx => Ok(Atom(Value::new_number(*ctx, this)));
+}
+
+impl<'js> IntoAtom<'js> for &str {
+    fn into_atom(self, ctx: &Ctx<'js>) -> Result<Atom<'js>> {
+        Atom::from_str(*ctx, self)
+    }
+
+    #[inline]
+    fn with_raw_key<R>(self, ctx: &Ctx<'js>, use_key: impl FnOnce(RawValue) -> R) -> Result<R> {
+        ctx.with_interned(self, use_key)
+    }
 }
 
 macro_rules! into_atom_int {

@@ -61,11 +61,11 @@ that is unset, from the checkout's
 the build fails and prints the commands that download it, which are these:
 
 ```sh
-sha="9749a871ac9f4fec0bc51eea60116890314e5e37" # rbun 0.3.1 / Bun 1.5.0
-dir="$HOME/.cache/rbun/bun-embed-${sha:0:12}"
+release="bun-embed-9749a871ac9f-abi3" # rbun 0.3.1 / Bun 1.5.0
+dir="$HOME/.cache/rbun/$release"
 mkdir -p "$dir"
 curl -fL -o "$dir/libbun_embed.dylib" \
-  "https://github.com/KeyChord/rbun/releases/download/bun-embed-${sha:0:12}/libbun_embed-aarch64-apple-darwin.dylib"
+  "https://github.com/KeyChord/rbun/releases/download/$release/libbun_embed-aarch64-apple-darwin.dylib"
 export RBUN_BUN_LIB_DIR="$dir"
 ```
 
@@ -191,7 +191,9 @@ bun run _build-bun && cargo test
 
 `cargo test` also checks that this README, the npm package and `build.rs` name the
 new version. When a function of the C ABI changes, increase `ABI_VERSION` in
-`embed.rs` and in `crates/rbun/src/ffi.rs`, so that an older library is refused.
+`embed.rs` and in `crates/rbun/src/ffi.rs`, so that an older library is refused, and
+in `releaseTag` in `npm/rbun/package.json`, so that the new library does not take the
+place of the one that published versions of rbun download.
 
 If an upstream change moved one of the patch anchors the codemod fails loudly
 (`JSSG patch anchor drifted`); fix
@@ -210,7 +212,7 @@ git tag v0.4.0 && git push origin main v0.4.0
 ```
 
 The [`publish`](.github/workflows/publish.yaml) workflow then runs all tests, publishes
-both crates and the npm package, and attaches them to the `bun-embed-<sha>` release. It
+both crates and the npm package, and attaches them to the library's release. It
 needs no tokens: crates.io and npm trust that workflow in the `release` environment, which
 only `v*` tags may use. If a run fails halfway, run its failed jobs again.
 
@@ -270,7 +272,9 @@ it is not a drop-in replacement for every rquickjs or Bun executable feature.
   hand. A class whose instances own large buffers calls `Ctx::report_memory`, so that
   the collector runs in time.
 - **Modules:** `Module::declare` registers source with Bun's loader (Bun
-  transpiles TS/JSX and declared modules may import anything Bun can);
+  transpiles TS/JSX and declared modules may import anything Bun can). Plain
+  JavaScript that imports nothing goes to JavaScriptCore as it is, without the
+  transpiler, so `toString()` of its functions returns the original text;
   `declare_def` is evaluated lazily on first import, like rquickjs; when a
   `Resolver` or `Loader` returns `Error::Resolving` or `Error::Loading`, Bun
   resolves the specifier itself, and any other error fails the import. Bun's own
@@ -443,7 +447,7 @@ on how much of the library was in memory already.
   upstream tests and the source revision come directly from this tree.
 - `packages/com/github/oven-sh/bun/dist/` — ignored generated build input and local Bun
   artifacts. `_vendor` recreates it from `src/`, then adds the embedding C
-  ABI/linker files and applies the codemod's source patches (four files).
+  ABI/linker files and applies the codemod's source patches (five files).
 - `packages/dev/improve/rbun/configs/patching/` — canonical JSSG codemod, added files,
   fixtures, dependencies, and generated `bun.gen.patch` review diff.
 - `packages/dev/improve/rbun/configs/bun/` — `_build-bun` and upstream test harness bins.
@@ -452,6 +456,6 @@ on how much of the library was in memory already.
 - `.github/workflows/benchmark.yaml` — runs the benchmarks, on request.
 - `.github/workflows/build-bun-embed.yaml` — builds `libbun_embed.dylib` on
   macOS runners when Bun or the patches change, publishes it to the
-  `bun-embed-<sha>` release, and runs all tests.
+  `bun-embed-<sha>-abi<version>` release, and runs all tests.
 - `.github/workflows/publish.yaml` — publishes the crates and the npm package
   when a version tag is pushed.

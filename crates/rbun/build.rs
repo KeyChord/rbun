@@ -7,9 +7,9 @@
 use std::env;
 use std::path::PathBuf;
 
-/// The Bun commit that this version is made for. `tests/versions.rs` checks that it is
-/// the same everywhere.
-const BUN_REVISION: &str = "9749a871ac9f4fec0bc51eea60116890314e5e37";
+/// The GitHub release with the library for this version: the Bun commit and the version of
+/// the C ABI. `tests/versions.rs` checks that it is the same everywhere.
+const RELEASE: &str = "bun-embed-9749a871ac9f-abi3";
 const LIBRARY: &str = "libbun_embed.dylib";
 
 fn main() {
@@ -44,15 +44,14 @@ fn main() {
 }
 
 fn how_to_get(library: &std::path::Path, configured: bool) -> String {
-    let short = &BUN_REVISION[..12];
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let from = if configured { "RBUN_BUN_LIB_DIR points to" } else { "RBUN_BUN_LIB_DIR is not set, so it was looked for in" };
     format!(
         "rbun needs {LIBRARY}, which is not at {}\n\
          ({from} that directory).\n\n\
          Download the prebuilt library:\n\n\
-         \x20 dir=\"$HOME/.cache/rbun/bun-embed-{short}\" && mkdir -p \"$dir\"\n\
-         \x20 curl -fL -o \"$dir/{LIBRARY}\" https://github.com/KeyChord/rbun/releases/download/bun-embed-{short}/libbun_embed-{arch}-apple-darwin.dylib\n\
+         \x20 dir=\"$HOME/.cache/rbun/{RELEASE}\" && mkdir -p \"$dir\"\n\
+         \x20 curl -fL -o \"$dir/{LIBRARY}\" https://github.com/KeyChord/rbun/releases/download/{RELEASE}/libbun_embed-{arch}-apple-darwin.dylib\n\
          \x20 export RBUN_BUN_LIB_DIR=\"$dir\"\n\n\
          or build it in a checkout of rbun, which takes a while:\n\n\
          \x20 bun install && bun run _vendor generate && bun run _build-bun\n",

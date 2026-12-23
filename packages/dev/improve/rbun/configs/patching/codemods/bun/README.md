@@ -14,14 +14,27 @@ embeddable by rbun. Applied to the generated Bun `dist/` by
 | `src/runtime/lib.rs` | Insert `pub(crate) mod embed;` after `pub(crate) mod dispatch;` (`mod_item`). | Mounts the C ABI module below in the runtime crate. |
 | `src/runtime/cli/test_command.rs` | Mount `test_command_embed.rs` as a child module, and re-export what `embed.rs` needs from it. | The `bun:test` runner's reporter and its way to run a file are private to that module. |
 | `src/jsc/bindings/ZigGlobalObject.cpp` | In `GlobalObject::moduleLoaderCreateImportMetaProperties` (`function_definition`), hand the freshly created `import.meta` to an `extern "C"` callback after upstream's module-graph setup and before returning it. | JSC caches whatever that hook returns as the module's `import.meta` and exposes no public getter for it afterwards, so this is the only point at which an embedder can attach its own properties to a module's real `import.meta`. All three Bun method tables (and Bake, via `INHERIT_HOOK_METHOD`) route to this one body. |
+| `src/jsc/bindings/ModuleLoader.cpp` | After `fetchESMSourceCodeAsync` (`function_definition`), add `fetchESMSourceCodeOfHost`, which has the source that a host gives transpiled, as if a plugin's `onLoad` had returned it. | `fetchESMSourceCode` is private to that file. Going through a plugin takes two calls into script for each module, and the resolver. |
 | `src/jsc/bindings/MimallocOverrideDarwin.cpp` | Make `BUN_CALLED_FROM_EXECUTABLE` false. | The executable replaces `malloc` and `free` for the whole process. A library must leave the allocator of its host alone. |
 | `files/src/runtime/embed.rs` (new) | The half of the `bun_embed_*` functions that is about the VM: process init, per-thread VM creation (holding the JSC API lock), the event loop (tick, wait, wake up from another thread), error reporting, module sources and resolution, the `import.meta` callback, eval, the native `bun:test` VM, one-shot programs, and the internal `Bun.WebView` child mode. | The surface `rbun::ffi` links against. |
 | `files/src/runtime/cli/test_command_embed.rs` (new) | Creates the reporter, runs one file, returns its counters. | See `test_command.rs` above. |
-| `files/src/jsc/bindings/RbunEmbed.cpp` (new) | The half that is about values: host functions and class instances that own Rust data, calls, properties, strings, JSON, promises, buffers, and marking the values that Rust holds. | JSC's public C API takes a lock for every call, converts every string to UTF-16, cannot attach data to a function, drops failed writes, and protects values one by one. |
+| `files/src/jsc/bindings/RbunEmbed.cpp` (new) | The half that is about values: host functions and class instances that own Rust data, calls, properties, modules, strings, JSON, promises, buffers, and marking the values that Rust holds. | JSC's public C API takes a lock for every call, converts every string to UTF-16, cannot attach data to a function, drops failed writes, and protects values one by one. |
 | `files/scripts/embed-dylib.ts` (new) | Asks Bun's build for the link step of the executable, builds its inputs, and links them as `libbun_embed.dylib` instead, exporting `bun_embed_*`, the JavaScriptCore C API and Bun's `symbols.txt`. Aliases `_mh_execute_header`, by which Bun finds its own image, to the header of the library. | The artifact rbun loads (`packages/com/github/oven-sh/bun/dist/build/release/libbun_embed.dylib`). |
 
+Three parts of `RbunEmbed.cpp` rely on more of JavaScriptCore than its headers offer,
+so look at them first when a new Bun does not compile or link:
+
+- `compilePlainModule` declares `BytecodeGenerator::generate` itself, because the
+  prebuilt WebKit comes without `BytecodeGenerator.h`, and puts the code it makes in
+  the private map of the `CodeCache`. It does in one parse what JavaScriptCore does in
+  two. It is only for modules that import nothing and that Bun would not transpile;
+  `mayNeedTranspiler` decides that, and errs on the side of the transpiler.
+- `HostEntryScope` does what `VMEntryScope::setUpSlow` does, without looking up the
+  thread.
+- `linkedCallFor` uses the links by which JavaScriptCore calls the reactions of promises.
+
 `embed.rs` has an `ABI_VERSION`, which `rbun::ffi` repeats. Increase both when a
-function changes.
+function changes, and `releaseTag` in `npm/rbun/package.json` with them.
 
 Each transform is routed by a content signature (`pub(crate) mod dispatch;` +
 `pub(crate) mod hw_exports;` for the crate root,

@@ -1,6 +1,7 @@
 name: benchmark
 
-# Runs `crates/rbun/benches/compare.rs` against the published `libbun_embed.dylib`:
+# Runs `crates/rbun/benches/compare.rs` against the published `libbun_embed.dylib`, or one
+# that `build-bun-embed.yaml` only built:
 # rquickjs and this version of rbun, and optionally an earlier version. Runners
 # differ, so everything that is compared runs in one job, and the versions take turns.
 
@@ -15,9 +16,14 @@ on:
         description: How often each version runs. An even number lets each go first equally often.
         type: number
         default: 4
+      library-run:
+        description: ID of a run of build-bun-embed that kept its library as an artifact, to use instead of the published one.
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   compare:
@@ -26,6 +32,7 @@ jobs:
     env:
       BASELINE: ${{ inputs.baseline }}
       ROUNDS: ${{ inputs.rounds }}
+      LIBRARY_RUN: ${{ inputs.library-run }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,12 +50,18 @@ jobs:
         run: |
           set -euo pipefail
           prepare() { # version, checkout
-            local out="$RUNNER_TEMP/bench/$1" sha tag asset
+            local out="$RUNNER_TEMP/bench/$1" tag asset
             mkdir -p "$out"
-            sha="$(git -C "$2" ls-tree HEAD packages/com/github/oven-sh/bun/src | awk '{print $3}')"
-            tag="bun-embed-${sha:0:12}" asset="libbun_embed-aarch64-apple-darwin.dylib"
-            gh release download "$tag" --dir "$out" --pattern "$asset" --pattern "$asset.sha256"
-            (cd "$out" && shasum -a 256 -c "$asset.sha256" && mv "$asset" libbun_embed.dylib)
+            # Up to rbun 0.3.1, the tag was made of the Bun commit alone.
+            tag="$(jq -r '.rbun.releaseTag // "bun-embed-" + .rbun.bunRevision[:12]' "$2/npm/rbun/package.json")"
+            asset="libbun_embed-aarch64-apple-darwin.dylib"
+            if [ "$1" = current ] && [ -n "$LIBRARY_RUN" ]; then
+              gh run download "$LIBRARY_RUN" --dir "$RUNNER_TEMP/library" --pattern 'bun-embed-aarch64-*'
+              mv "$RUNNER_TEMP"/library/*/libbun_embed.dylib "$out/"
+            else
+              gh release download "$tag" --dir "$out" --pattern "$asset" --pattern "$asset.sha256"
+              (cd "$out" && shasum -a 256 -c "$asset.sha256" && mv "$asset" libbun_embed.dylib)
+            fi
             # Both versions run the same benchmarks: those of this checkout. They use
             # rquickjs's macros, which rbun's own manifest enables only since 0.3.0.
             if [ "$2" != . ]; then

@@ -88,10 +88,12 @@ pub(crate) type DeferredJob = Box<dyn FnOnce() -> Result<()>>;
 pub(crate) struct RuntimeInner {
     pub(crate) vm: *mut c_void,
     pub(crate) global: RawGlobal,
+    /// Never freed.
+    pub(crate) host: &'static ffi::Host,
     pub(crate) heap: Heap,
     pub(crate) cwd: PathBuf,
-    test_mode: bool,
-    /// Whether the bootstrap script has run.
+    pub(crate) test_mode: bool,
+    /// Whether Bun asks this runtime for modules, which is the last step.
     booted: Cell<bool>,
     /// `RBUN_DEBUG` is set: log how modules resolve.
     pub(crate) debug: bool,
@@ -105,7 +107,7 @@ pub(crate) struct RuntimeInner {
     /// goes on where Rust called into script.
     pub(crate) panic: Cell<Option<Box<dyn Any + Send>>>,
     pub(crate) pending_exception: Cell<Option<Handle>>,
-    /// Functions and symbols from the bootstrap script.
+    /// Symbols, and functions that script made, for [`Ctx::helper`].
     pub(crate) helpers: RefCell<HashMap<&'static str, Handle, FastHasher>>,
     /// Strings that were used as property keys.
     pub(crate) atoms: RefCell<HashMap<Box<str>, Handle, FastHasher>>,
@@ -240,6 +242,8 @@ impl Runtime {
         let inner: &'static RuntimeInner = Box::leak(Box::new(RuntimeInner {
             vm,
             global,
+            // SAFETY: the VM's global object. What the call returns is never freed.
+            host: unsafe { &*ffi::bun_embed_host_create(global) },
             heap: Heap::new(),
             cwd,
             test_mode,
@@ -267,7 +271,7 @@ impl Runtime {
 
         let runtime = Runtime { inner };
         runtime.with(|ctx| {
-            let booted = ctx.bootstrap();
+            let booted = crate::module::set_hooks(ctx);
             booted.map_err(|error| Error::Init(crate::utils::format_error(&ctx, error)))
         })?;
         inner.booted.set(true);

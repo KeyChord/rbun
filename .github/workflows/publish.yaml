@@ -173,7 +173,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           set -euo pipefail
-          tag="bun-embed-$(jq -r '.rbun.bunRevision[:12]' npm/rbun/package.json)"
+          tag="$(jq -r .rbun.releaseTag npm/rbun/package.json)"
           cd out
           for crate in rbun-macros rbun; do
             curl -fsSLO --retry 5 --retry-all-errors "https://static.crates.io/crates/$crate/$crate-$VERSION.crate"

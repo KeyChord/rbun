@@ -4,9 +4,10 @@ name: build-bun-embed
 # as a release asset so downstream consumers (e.g. KeyChord/Chord) don't have to
 # spend an hour rebuilding Bun on every CI run. Then tests the crate with it.
 #
-# The release tag is derived from the Bun submodule commit: `bun-embed-<bun-sha>`.
+# The release tag, `releaseTag` in `npm/rbun/package.json`, names the Bun commit and the
+# version of the C ABI: `bun-embed-<bun-sha>-abi<version>`.
 # Next to each dylib is a digest of what it was built from. If the patches change
-# and the commit does not, that no longer matches, and the dylib is replaced. When
+# and the tag does not, that no longer matches, and the dylib is replaced. When
 # it matches, the job only tests the crate with the published dylib.
 #
 # `publish.yaml` also runs this, before it publishes a version.
@@ -19,6 +20,10 @@ on:
         description: Rebuild and overwrite the release even if it already exists
         type: boolean
         default: false
+      publish:
+        description: Put what was built in the release. Without it, the run keeps it as an artifact.
+        type: boolean
+        default: true
   push:
     branches:
       - main
@@ -66,7 +71,7 @@ jobs:
           sha="$(git -C packages/com/github/oven-sh/bun/src rev-parse HEAD)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=${sha:0:12}" >> "$GITHUB_OUTPUT"
-          echo "tag=bun-embed-${sha:0:12}" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r .rbun.releaseTag npm/rbun/package.json)" >> "$GITHUB_OUTPUT"
           echo "asset=libbun_embed-${{ matrix.arch }}-apple-darwin.dylib" >> "$GITHUB_OUTPUT"
           echo "version=$(jq -r .version packages/com/github/oven-sh/bun/src/package.json)" >> "$GITHUB_OUTPUT"
           # The commit of Bun, every difference from it, and how it is built.
@@ -151,12 +156,24 @@ jobs:
       - name: Install rustup
         uses: dtolnay/rust-toolchain@stable
 
-      - name: ccache
+      # Bun's build has a compiler cache of its own, in the folder that this names. Its
+      # precompiled header needs the leniency, which Bun sets outside of CI only.
+      - name: Configure the compiler cache
         if: steps.existing.outputs.skip != 'true'
-        uses: hendrikmuhs/ccache-action@v1
+        run: |
+          echo "BUN_BUILD_CACHE_DIR=$RUNNER_TEMP/bun-build-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,locale,random_seed,clang_index_store,gcno_cwd" >> "$GITHUB_ENV"
+
+      - name: Get the compiler cache
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/cache/restore@v4
         with:
-          key: bun-embed-${{ matrix.arch }}-${{ steps.bun.outputs.short }}
-          max-size: 4G
+          path: ${{ runner.temp }}/bun-build-cache/ccache
+          key: ccache-${{ matrix.arch }}-${{ steps.bun.outputs.short }}-${{ steps.bun.outputs.inputs }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-${{ steps.bun.outputs.short }}-
+            ccache-${{ matrix.arch }}-
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
@@ -174,6 +191,14 @@ jobs:
           # The build applies the patches again. The digest is that of the committed diff.
           git diff --exit-code -- packages/dev/improve/rbun/configs/patching/bun.gen.patch \
             || { echo "::error::bun.gen.patch is out of date: run \`bun run _vendor generate\`"; exit 1; }
+
+      # Now, so that a failing test does not lose it.
+      - name: Save the compiler cache
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bun-build-cache/ccache
+          key: ccache-${{ matrix.arch }}-${{ steps.bun.outputs.short }}-${{ steps.bun.outputs.inputs }}
 
       - name: Test embedding
         run: |
@@ -205,8 +230,9 @@ jobs:
           shasum -a 256 "${{ steps.bun.outputs.asset }}" > "${{ steps.bun.outputs.asset }}.sha256"
           echo "${{ steps.bun.outputs.inputs }}" > "${{ steps.bun.outputs.asset }}.inputs"
 
+      # Only a run by hand has the input at all.
       - name: Publish release asset
-        if: steps.existing.outputs.skip != 'true'
+        if: steps.existing.outputs.skip != 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

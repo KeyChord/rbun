@@ -11,6 +11,7 @@
 //! one-time cost for rbun.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -253,6 +254,10 @@ mod bun {
         })
     }
 
+    pub fn evict_modules<'a>(engine: &Engine, names: impl Iterator<Item = &'a String>) {
+        engine.ctx.with(|ctx| names.for_each(|name| ctx.evict_module(name)));
+    }
+
     pub fn promise_roundtrip(engine: &Engine, iterations: u32) -> i32 {
         engine.ctx.with(|ctx| {
             let f: Function = ctx.eval("async (a) => a + 1").unwrap();
@@ -403,25 +408,63 @@ fn scripts(c: &mut Criterion) {
     }
 }
 
-fn module_evaluate(c: &mut Criterion) {
-    let mut group = c.benchmark_group("module_evaluate");
-    let q = qjs::engine();
-    let r = bun::engine();
-    let mut n = 0u64;
+/// Modules stay for as long as their context does, in both engines, and the next one takes
+/// longer the more there are. So both start again every so many, which is not timed: rquickjs
+/// with a new context, and rbun, which has but one, by evicting them.
+const MODULES_PER_CONTEXT: usize = 100;
+
+fn module_group(c: &mut Criterion, name: &str, source: impl Fn(u64) -> String) {
+    // No name and, but for `module_evaluate`, no source is ever used twice.
+    let count = Cell::new(0u64);
+    let modules = |iterations: u64| -> Vec<(String, String)> {
+        let module = |_| {
+            let n = count.replace(count.get() + 1);
+            (format!("bench_{name}_{n}"), source(n))
+        };
+        (0..iterations).map(module).collect()
+    };
+
+    let mut group = c.benchmark_group(name);
     group.bench_function("rquickjs", |b| {
-        b.iter(|| {
-            n += 1;
-            black_box(qjs::module_evaluate(&q, &format!("bench_mod_{n}"), MODULE_SRC))
+        b.iter_custom(|iterations| {
+            let mut spent = Duration::ZERO;
+            for modules in modules(iterations).chunks(MODULES_PER_CONTEXT) {
+                let q = qjs::engine();
+                let start = Instant::now();
+                for (name, source) in modules {
+                    black_box(qjs::module_evaluate(&q, name, source));
+                }
+                spent += start.elapsed();
+            }
+            spent
         })
     });
-    let mut n = 0u64;
+    let r = bun::engine();
     group.bench_function("rbun", |b| {
-        b.iter(|| {
-            n += 1;
-            black_box(bun::module_evaluate(&r, &format!("bench_mod_{n}"), MODULE_SRC))
+        b.iter_custom(|iterations| {
+            let mut spent = Duration::ZERO;
+            for modules in modules(iterations).chunks(MODULES_PER_CONTEXT) {
+                let start = Instant::now();
+                for (name, source) in modules {
+                    black_box(bun::module_evaluate(&r, name, source));
+                }
+                spent += start.elapsed();
+                bun::evict_modules(&r, modules.iter().map(|(name, _)| name));
+            }
+            spent
         })
     });
     group.finish();
+}
+
+fn module_evaluate(c: &mut Criterion) {
+    module_group(c, "module_evaluate", |_| MODULE_SRC.to_string());
+}
+
+/// As `module_evaluate`, but no source is ever the same, so nothing that an engine keeps
+/// from one evaluation helps the next.
+fn module_evaluate_new(c: &mut Criterion) {
+    module_group(c, "module_evaluate_new", |n| format!("{MODULE_SRC}export const id = {n};\n"));
 }
 
 fn promise_roundtrip(c: &mut Criterion) {
@@ -438,6 +481,6 @@ fn promise_roundtrip(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(30).measurement_time(Duration::from_secs(3)).warm_up_time(Duration::from_secs(1));
-    targets = runtime_create, eval_expression, call_js_function, call_host_function, call_class_method, object_properties, string_roundtrip, json_roundtrip, scripts, module_evaluate, promise_roundtrip
+    targets = runtime_create, eval_expression, call_js_function, call_host_function, call_class_method, object_properties, string_roundtrip, json_roundtrip, scripts, module_evaluate, module_evaluate_new, promise_roundtrip
 }
 criterion_main!(benches);

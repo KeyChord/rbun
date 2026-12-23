@@ -46,9 +46,10 @@ impl<'js> Object<'js> {
     /// `object[key]`.
     pub fn get<K: IntoAtom<'js>, V: FromJs<'js>>(&self, key: K) -> Result<V> {
         let ctx = self.ctx;
-        let key = key.into_atom(&ctx)?;
-        // SAFETY: a live context, object and key.
-        let value = ctx.check_value(|exception| unsafe { ffi::bun_embed_get(ctx.global(), self.raw(), key.raw(), exception) })?;
+        let value = key.with_raw_key(&ctx, |key| {
+            // SAFETY: a live context, object and key.
+            ctx.check_value(|exception| unsafe { ffi::bun_embed_get(ctx.host(), self.raw(), key, exception) })
+        })??;
         V::from_js(&ctx, value)
     }
 
@@ -56,10 +57,11 @@ impl<'js> Object<'js> {
     /// read-only.
     pub fn set<K: IntoAtom<'js>, V: IntoJs<'js>>(&self, key: K, value: V) -> Result<()> {
         let ctx = self.ctx;
-        let key = key.into_atom(&ctx)?;
         let value = value.into_js(&ctx)?;
-        // SAFETY: a live context, object, key and value.
-        ctx.check(|exception| unsafe { ffi::bun_embed_set(ctx.global(), self.raw(), key.raw(), value.raw(), exception) })
+        key.with_raw_key(&ctx, |key| {
+            // SAFETY: a live context, object, key and value.
+            ctx.check(|exception| unsafe { ffi::bun_embed_set(ctx.host(), self.raw(), key, value.raw(), exception) })
+        })?
     }
 
     /// `key in object`.

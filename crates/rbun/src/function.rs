@@ -31,7 +31,7 @@ use crate::error::{BorrowError, Error, Exception, Result};
 use crate::ffi::{self, CallInfo, RawValue, property};
 use crate::heap::{HostData, SMALL_DATA, drop_host_data, encoding};
 use crate::runtime::{DeferredJob, RuntimeInner};
-use crate::value::{FromJs, IntoJs, Object, Promise, Value, raw_values};
+use crate::value::{FromJs, IntoJs, Object, Promise, Value};
 
 pub use crate::value::{Constructor, Function};
 
@@ -133,18 +133,34 @@ where
 /// a tuple does: `function.call((1, "two"))`.
 pub struct Args<'js> {
     ctx: Ctx<'js>,
-    this: Option<Value<'js>>,
-    args: SmallVec<[Value<'js>; 4]>,
+    this: RawValue,
+    /// As a call takes them.
+    raw: SmallVec<[RawValue; 6]>,
+    /// What keeps `this` and the arguments that are cells alive.
+    cells: SmallVec<[Value<'js>; 4]>,
 }
 
 impl<'js> Args<'js> {
+    #[inline]
     pub fn new(ctx: Ctx<'js>, capacity: usize) -> Self {
-        Args { ctx, this: None, args: SmallVec::with_capacity(capacity) }
+        Args { ctx, this: encoding::UNDEFINED, raw: SmallVec::with_capacity(capacity), cells: SmallVec::new() }
     }
 
+    /// The bits of a value, which stays alive for as long as this does.
+    #[inline]
+    fn keep(&mut self, value: Value<'js>) -> RawValue {
+        let raw = value.raw();
+        if encoding::is_cell(raw) {
+            self.cells.push(value);
+        }
+        raw
+    }
+
+    #[inline]
     pub fn push_arg<T: IntoJs<'js>>(&mut self, arg: T) -> Result<()> {
         let arg = arg.into_js(&self.ctx)?;
-        self.args.push(arg);
+        let raw = self.keep(arg);
+        self.raw.push(raw);
         Ok(())
     }
 
@@ -154,15 +170,16 @@ impl<'js> Args<'js> {
 
     /// Set `this`, which is `undefined` otherwise.
     pub fn this<T: IntoJs<'js>>(&mut self, this: T) -> Result<()> {
-        self.this = Some(this.into_js(&self.ctx)?);
+        let this = this.into_js(&self.ctx)?;
+        self.this = self.keep(this);
         Ok(())
     }
 
     pub fn len(&self) -> usize {
-        self.args.len()
+        self.raw.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.args.is_empty()
+        self.raw.is_empty()
     }
 
     /// Call `function` with these arguments.
@@ -177,6 +194,7 @@ pub trait IntoArg<'js> {
 }
 
 impl<'js, T: IntoJs<'js>> IntoArg<'js> for T {
+    #[inline]
     fn into_arg(self, args: &mut Args<'js>) -> Result<()> {
         args.push_arg(self)
     }
@@ -194,7 +212,8 @@ impl<'js, T: IntoJs<'js>> IntoArg<'js> for Rest<T> {
 
 /// The arguments of a call: a tuple of [`IntoArg`], or [`Args`].
 pub trait IntoArgs<'js>: Sized {
-    fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>>;
+    /// Add them to `args`.
+    fn into_args(self, args: &mut Args<'js>) -> Result<()>;
 
     /// Call `function` with these arguments.
     fn apply<R: FromJs<'js>>(self, function: &Function<'js>) -> Result<R> {
@@ -203,8 +222,11 @@ pub trait IntoArgs<'js>: Sized {
 }
 
 impl<'js> IntoArgs<'js> for Args<'js> {
-    fn into_args(self, _ctx: &Ctx<'js>) -> Result<Args<'js>> {
-        Ok(self)
+    fn into_args(self, args: &mut Args<'js>) -> Result<()> {
+        args.this = self.this;
+        args.raw.extend_from_slice(&self.raw);
+        args.cells.extend(self.cells);
+        Ok(())
     }
 }
 
@@ -392,13 +414,12 @@ pub trait IntoJsFunc<'js, P> {
 macro_rules! for_tuples {
     ($($t:ident)*) => {
         impl<'js, $($t: IntoArg<'js>),*> IntoArgs<'js> for ($($t,)*) {
-            #[allow(non_snake_case, unused_mut)]
+            #[allow(non_snake_case, unused_variables)]
             #[inline]
-            fn into_args(self, ctx: &Ctx<'js>) -> Result<Args<'js>> {
+            fn into_args(self, args: &mut Args<'js>) -> Result<()> {
                 let ($($t,)*) = self;
-                let mut args = Args::new(*ctx, 0);
-                $($t.into_arg(&mut args)?;)*
-                Ok(args)
+                $($t.into_arg(args)?;)*
+                Ok(())
             }
         }
 
@@ -608,38 +629,43 @@ impl<'js> Function<'js> {
     /// The promise reactions that the call leaves behind run before this returns,
     /// unless this is inside a function that script called.
     pub fn call<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
-        self.call_arg(args.into_args(self.ctx())?)
+        let mut all = Args::new(*self.ctx(), 0);
+        args.into_args(&mut all)?;
+        R::from_js(self.ctx(), self.call_with(&all)?)
     }
 
     /// Call the function with [`Args`].
     pub fn call_arg<R: FromJs<'js>>(&self, args: Args<'js>) -> Result<R> {
-        let ctx = *self.ctx();
-        let raw = raw_values(&args.args);
-        let this = args.this.as_ref().map_or(encoding::UNDEFINED, Value::raw);
+        R::from_js(self.ctx(), self.call_with(&args)?)
+    }
+
+    #[inline]
+    fn call_with(&self, args: &Args<'js>) -> Result<Value<'js>> {
+        let ctx = self.ctx();
         // SAFETY: a live context, function and arguments.
-        let result = ctx.check_script(|exception| unsafe {
-            ffi::bun_embed_call(ctx.global(), self.raw(), this, raw.as_ptr(), raw.len(), exception)
-        })?;
-        R::from_js(&ctx, result)
+        ctx.check_script(|exception| unsafe {
+            ffi::bun_embed_call(ctx.host(), self.raw(), args.this, args.raw.as_ptr(), args.raw.len(), exception)
+        })
     }
 
     /// `new function(...args)`.
     pub fn construct<A: IntoArgs<'js>, R: FromJs<'js>>(&self, args: A) -> Result<R> {
         let ctx = *self.ctx();
-        let args = args.into_args(&ctx)?;
-        let raw = raw_values(&args.args);
+        let mut all = Args::new(ctx, 0);
+        args.into_args(&mut all)?;
         // SAFETY: a live context, function and arguments.
         let result = ctx.check_script(|exception| unsafe {
-            ffi::bun_embed_construct(ctx.global(), self.raw(), raw.as_ptr(), raw.len(), exception)
+            ffi::bun_embed_construct(ctx.host(), self.raw(), all.raw.as_ptr(), all.raw.len(), exception)
         })?;
         R::from_js(&ctx, result)
     }
 
     /// Call the function later, when Rust next runs the event loop.
     pub fn defer<A: IntoArgs<'js>>(&self, args: A) -> Result<()> {
-        let args = args.into_args(self.ctx())?;
+        let mut all = Args::new(*self.ctx(), 0);
+        args.into_args(&mut all)?;
         let function = self.clone();
-        let job: Box<dyn FnOnce() -> Result<()> + 'js> = Box::new(move || function.call_arg(args));
+        let job: Box<dyn FnOnce() -> Result<()> + 'js> = Box::new(move || function.call_arg(all));
         // SAFETY: only the lifetime differs. The queue is part of the runtime, which
         // is never freed.
         let job: DeferredJob = unsafe { crate::ctx::change_lifetime(job) };

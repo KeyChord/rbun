@@ -15,6 +15,10 @@
       "language": "cpp"
     },
     {
+      "path": "src/jsc/bindings/ModuleLoader.cpp",
+      "language": "cpp"
+    },
+    {
       "path": "src/jsc/bindings/MimallocOverrideDarwin.cpp",
       "language": "cpp"
     }

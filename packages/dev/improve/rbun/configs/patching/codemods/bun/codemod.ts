@@ -28,6 +28,11 @@
  *                               `AbstractModuleRecord`), so this push-shaped hook
  *                               is how rbun offers rquickjs's `Module::meta`
  *                               capability without patching JSC internals.
+ *   src/jsc/bindings/ModuleLoader.cpp
+ *                               Let `RbunEmbed.cpp` have the source that a host
+ *                               gives transpiled, through a function that is
+ *                               private to this file. A plugin's `onLoad` is the
+ *                               only other way to it, with two calls into script.
  *   src/jsc/bindings/MimallocOverrideDarwin.cpp
  *                               Bun's `operator new` and `operator delete`,
  *                               which the executable exports to the whole
@@ -62,6 +67,10 @@ async function codemod(root: SgRoot<Cpp | Rust>): Promise<string | null> {
   // src/jsc/bindings/ZigGlobalObject.cpp: the per-module `import.meta` factory.
   if (source.includes("GlobalObject::moduleLoaderCreateImportMetaProperties")) {
     return patchImportMeta(root);
+  }
+  // src/jsc/bindings/ModuleLoader.cpp: where the source of a module comes from.
+  if (source.includes("JSValue fetchESMSourceCodeAsync(") && source.includes("static JSValue fetchESMSourceCode(")) {
+    return patchModuleLoader(root);
   }
   // src/jsc/bindings/MimallocOverrideDarwin.cpp: the allocator on macOS.
   if (source.includes("#define BUN_CALLED_FROM_EXECUTABLE")) {
@@ -164,6 +173,38 @@ function patchImportMeta(root: SgRoot<Cpp>): string | null {
 extern "C" void (*bun_embed_import_meta_callback)(void* globalObject, JSC::EncodedJSValue key, JSC::EncodedJSValue meta) = nullptr;
 
 JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObject* globalObject,`,
+        },
+      ],
+    },
+  ]);
+}
+
+/**
+ * `src/jsc/bindings/ModuleLoader.cpp`: make a module from the source that a host
+ * gives, exactly as if the `onLoad` callback of a plugin had returned it.
+ */
+function patchModuleLoader(root: SgRoot<Cpp>): string | null {
+  return applyJssgNodePatches(root, [
+    {
+      contains: "JSValue fetchESMSourceCodeAsync(",
+      kinds: ["function_definition"],
+      replacements: [
+        {
+          from: `    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+}`,
+          marker: MARKER,
+          to: `    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+}
+
+// ${MARKER} for \`bun_embed_module_import\` in RbunEmbed.cpp: the promise for the source
+// code of a module, as if an \`onLoad\` callback had returned these UTF-8 contents.
+JSValue fetchESMSourceCodeOfHost(Zig::GlobalObject* globalObject, JSC::JSString* specifierJS, BunString* specifier, const uint8_t* contents, size_t length, BunLoaderType loader)
+{
+    ErrorableResolvedSource res;
+    BunString referrer = Bun::toString(JSC::getVM(globalObject).propertyNames->undefinedKeyword.string());
+    CodeString source { contentsFromBytes(contents, length), JSValue(), loader };
+    return fetchESMSourceCode<true>(globalObject, nullptr, specifierJS, &res, specifier, &referrer, nullptr, false, &source);
+}`,
         },
       ],
     },

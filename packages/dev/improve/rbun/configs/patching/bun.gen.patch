@@ -203,12 +203,33 @@ index 89669a0..8506415 100644
  
  BUN_OPERATOR_NEW operator new(size_t size)
  {
+diff --git a/src/jsc/bindings/ModuleLoader.cpp b/src/jsc/bindings/ModuleLoader.cpp
+index 8c69351..bf55732 100644
+--- a/src/jsc/bindings/ModuleLoader.cpp
++++ b/src/jsc/bindings/ModuleLoader.cpp
+@@ -1628,6 +1628,16 @@ JSValue fetchESMSourceCodeAsync(
+     return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+ }
+ 
++// [rbun patch] for `bun_embed_module_import` in RbunEmbed.cpp: the promise for the source
++// code of a module, as if an `onLoad` callback had returned these UTF-8 contents.
++JSValue fetchESMSourceCodeOfHost(Zig::GlobalObject* globalObject, JSC::JSString* specifierJS, BunString* specifier, const uint8_t* contents, size_t length, BunLoaderType loader)
++{
++    ErrorableResolvedSource res;
++    BunString referrer = Bun::toString(JSC::getVM(globalObject).propertyNames->undefinedKeyword.string());
++    CodeString source { contentsFromBytes(contents, length), JSValue(), loader };
++    return fetchESMSourceCode<true>(globalObject, nullptr, specifierJS, &res, specifier, &referrer, nullptr, false, &source);
++}
++
+ // Returns the JSSourceCode or a promise for it. Empty without an exception means it's waiting on the next onLoad callback's promise.
+ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, PendingVirtualModuleResult* pendingModule, JSValue value)
+ {
 diff --git a/src/jsc/bindings/RbunEmbed.cpp b/src/jsc/bindings/RbunEmbed.cpp
 new file mode 100644
-index 0000000..9f0040b
+index 0000000..78f2dee
 --- /dev/null
 +++ b/src/jsc/bindings/RbunEmbed.cpp
-@@ -0,0 +1,820 @@
+@@ -0,0 +1,1494 @@
 +// [rbun patch] The value-level half of rbun's embedding ABI.
 +//
 +// JavaScriptCore's public C API covers most of what a host needs, but not the
@@ -233,32 +254,87 @@ index 0000000..9f0040b
 +
 +#include "BunClientData.h"
 +#include "GeneratedDomContext.h"
++#include "ModuleGraph.h"
 +#include "ZigGlobalObject.h"
 +#include <wtf/SIMDUTF.h>
 +
 +#include <JavaScriptCore/AbstractSlotVisitorInlines.h>
 +#include <JavaScriptCore/CallFrameInlines.h>
++#include <JavaScriptCore/CodeCache.h>
 +#include <JavaScriptCore/Completion.h>
 +#include <JavaScriptCore/ConstructData.h>
 +#include <JavaScriptCore/DateInstance.h>
++#include <JavaScriptCore/DeclaredNamesLink.h>
 +#include <JavaScriptCore/ErrorInstance.h>
 +#include <JavaScriptCore/HeapInlines.h>
++#include <JavaScriptCore/HeapObserver.h>
 +#include <JavaScriptCore/InternalFunction.h>
 +#include <JavaScriptCore/JSArrayBuffer.h>
 +#include <JavaScriptCore/JSArrayBufferView.h>
 +#include <JavaScriptCore/JSCInlines.h>
 +#include <JavaScriptCore/JSDestructibleObject.h>
 +#include <JavaScriptCore/JSNativeStdFunction.h>
++#include <JavaScriptCore/JSModuleLoader.h>
++#include <JavaScriptCore/JSModuleLoaderInlines.h>
++#include <JavaScriptCore/JSModuleNamespaceObject.h>
 +#include <JavaScriptCore/JSONObject.h>
++#include <JavaScriptCore/JSONObjectInlines.h>
 +#include <JavaScriptCore/JSPromise.h>
++#include <JavaScriptCore/MicrotaskCallInlines.h>
++#include <JavaScriptCore/ModuleAnalyzer.h>
++#include <JavaScriptCore/ModuleRegistryEntry.h>
++#include <JavaScriptCore/Nodes.h>
 +#include <JavaScriptCore/ObjectConstructor.h>
++#include <JavaScriptCore/Parser.h>
++#include <JavaScriptCore/ParserError.h>
 +#include <JavaScriptCore/SimpleMarkingConstraint.h>
 +#include <JavaScriptCore/SlotVisitorInlines.h>
 +#include <JavaScriptCore/SourceCode.h>
 +#include <JavaScriptCore/Symbol.h>
++#include <JavaScriptCore/UnlinkedModuleProgramCodeBlock.h>
++#include <JavaScriptCore/VMEntryScopeInlines.h>
++#include <JavaScriptCore/VMInlines.h>
 +#include <wtf/URL.h>
 +
 +extern "C" JSC::EncodedJSValue BunString__createUTF8ForJS(JSC::JSGlobalObject*, const char*, size_t);
++extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
++namespace Bun {
++void forgetAsyncContextOfLoadedFile();
++// In `ModuleLoader.cpp`, from the codemod.
++JSC::JSValue fetchESMSourceCodeOfHost(Zig::GlobalObject*, JSC::JSString* specifierJS, BunString* specifier, const uint8_t* contents, size_t length, BunLoaderType);
++}
++// In `src/runtime/embed.rs`.
++extern "C" bool Rbun__eventLoopOwesCheckpoint(void* bunVM);
++
++namespace JSC {
++
++// JavaScriptCore parses a module once to find its exports and once more to compile it.
++// `compilePlainModule` does both with one tree, for which it needs two things that WebKit
++// does not offer. If either changes, this does not compile or link.
++
++// The headers of the prebuilt WebKit lack `BytecodeGenerator.h`. This is what is used of it.
++class BytecodeGenerator {
++public:
++    template<typename Node, typename UnlinkedCodeBlock>
++    static ParserError generate(VM&, Node*, const SourceCode&, UnlinkedCodeBlock*, OptionSet<CodeGenerationMode>, const RefPtr<TDZEnvironmentLink>&, const FixedVector<Identifier>*, const PrivateNameEnvironment*, OptimizeBytecode, RefPtr<DeclaredNamesLink>);
++};
++extern template ParserError BytecodeGenerator::generate<ModuleProgramNode, UnlinkedModuleProgramCodeBlock>(VM&, ModuleProgramNode*, const SourceCode&, UnlinkedModuleProgramCodeBlock*, OptionSet<CodeGenerationMode>, const RefPtr<TDZEnvironmentLink>&, const FixedVector<Identifier>*, const PrivateNameEnvironment*, OptimizeBytecode, RefPtr<DeclaredNamesLink>);
++
++}
++
++// The private map of a `CodeCache`. An explicit instantiation may name private members.
++JSC::CodeCacheMap& rbunCodeCacheMap(JSC::CodeCache&);
++template<auto member> struct RbunCodeCacheMap {
++    friend JSC::CodeCacheMap& rbunCodeCacheMap(JSC::CodeCache& cache) { return cache.*member; }
++};
++template struct RbunCodeCacheMap<&JSC::CodeCache::m_sourceCode>;
++
++// The same for how many times script was entered from outside, which `HostEntryScope` counts.
++uint64_t& rbunOutermostEntryCount(JSC::VM&);
++template<auto member> struct RbunOutermostEntryCount {
++    friend uint64_t& rbunOutermostEntryCount(JSC::VM& vm) { return vm.*member; }
++};
++template struct RbunOutermostEntryCount<&JSC::VM::m_outermostEntryCount>;
 +
 +// Bun compiles with `-fvisibility=hidden`. `scripts/embed-dylib.ts` finds the
 +// functions to export by this macro.
@@ -371,6 +447,171 @@ index 0000000..9f0040b
 +    return WebCore::clientData(vm)->isStoppingOrStopped(vm);
 +}
 +
++// ─── Host ────────────────────────────────────────────────────────────────
++
++// Where plain properties are, by the structure of the object and the key. Reading or
++// writing one again then takes no lookup, as in code that the JIT compiled.
++//
++// An entry is right for as long as its structure and its key exist: a structure that
++// is not a dictionary never moves a property or changes its attributes, and it keeps
++// the key alive. A collection can free both and give their addresses to others, so
++// the table is emptied after each one.
++class PropertyCache final : public HeapObserver {
++public:
++    struct Entry {
++        UniquedStringImpl* uid { nullptr };
++        StructureID structureID {};
++        uint16_t offset { 0 };
++        bool isWritable { false };
++    };
++
++    ALWAYS_INLINE Entry* find(StructureID structureID, const StringImpl* uid)
++    {
++        auto& entry = entryFor(structureID, uid);
++        return entry.uid == uid && entry.structureID == structureID ? &entry : nullptr;
++    }
++
++    void add(JSObject* object, UniquedStringImpl* uid, PropertyOffset offset, bool isWritable)
++    {
++        auto* structure = object->structure();
++        if (offset < 0 || offset > std::numeric_limits<uint16_t>::max() || !structure->propertyAccessesAreCacheable() || structure->isDictionary()
++            || structure->isCompiledStructure() || structure->typeInfo().getOwnPropertySlotIsImpure())
++            return;
++        entryFor(object->structureID(), uid) = { uid, object->structureID(), static_cast<uint16_t>(offset), isWritable && !structure->isImmutableProperty(uid) };
++    }
++
++    void willGarbageCollect() final {}
++    void didGarbageCollect(CollectionScope) final {}
++    void clearCachesInEpilogue() final { m_entries.fill({}); }
++
++private:
++    static constexpr size_t size = 256;
++
++    ALWAYS_INLINE Entry& entryFor(StructureID structureID, const StringImpl* uid)
++    {
++        // Both are aligned to 16 bytes.
++        return m_entries[((std::bit_cast<uint32_t>(structureID) >> 4) ^ (std::bit_cast<uintptr_t>(uid) >> 4)) % size];
++    }
++
++    std::array<Entry, size> m_entries {};
++};
++
++// What JavaScriptCore found in the text of a module that needs neither Bun's transpiler nor
++// any other module.
++struct PlainModule {
++    String text;
++    CodeFeatures features;
++    bool hasTopLevelAwait;
++    // The name of each export, and of the variable behind it.
++    Vector<std::pair<Identifier, Identifier>, 4> exports;
++};
++
++// The plain modules of late, so that a host that makes many modules from one text has it
++// analyzed once. JavaScriptCore keeps the compiled code of a text in the same way.
++class PlainModuleCache {
++public:
++    static constexpr size_t maxLength = 16 * 1024;
++
++    const PlainModule* find(std::span<const uint8_t> text)
++    {
++        auto& entry = entryFor(text);
++        return entry && equal(entry->text.impl(), byteCast<Latin1Character>(text)) ? &*entry : nullptr;
++    }
++
++    void add(const String& text, const JSModuleRecord& record)
++    {
++        if (text.length() > maxLength)
++            return;
++        PlainModule plain { text, record.features(), record.hasTLA(), {} };
++        for (auto& entry : record.exportEntries().values())
++            plain.exports.append({ entry.exportName, entry.localName });
++        entryFor(byteCast<uint8_t>(text.span8())) = WTF::move(plain);
++    }
++
++private:
++    static constexpr size_t size = 16;
++
++    // `find` compares the whole text, so that a poor hash costs time and nothing else.
++    std::optional<PlainModule>& entryFor(std::span<const uint8_t> text)
++    {
++        return m_entries[StringHasher::computeHashAndMaskTop8Bits(byteCast<Latin1Character>(text.first(std::min<size_t>(text.size(), 256)))) % size];
++    }
++
++    std::array<std::optional<PlainModule>, size> m_entries {};
++};
++
++// What the calls that a host makes most need each time. One for each VM, never freed.
++struct Host {
++    // Whether `bun_embed_vm_drain_microtasks` has anything to do after the call into
++    // script that returned last. The host reads it, unless the call threw.
++    bool needsCheckpoint { true };
++    Zig::GlobalObject* globalObject;
++    VM& vm;
++    void* bunVM;
++    // The last function that was called without a link. See `linkedCallFor`.
++    ExecutableBase* lastUnlinked { nullptr };
++    PropertyCache properties {};
++    PlainModuleCache plainModules {};
++};
++
++RBUN_EXPORT Host* bun_embed_host_create(JSGlobalObject* globalObject)
++{
++    auto* zigGlobalObject = static_cast<Zig::GlobalObject*>(globalObject);
++    auto* host = new Host { .globalObject = zigGlobalObject, .vm = getVM(globalObject), .bunVM = zigGlobalObject->bunVM() };
++    host->vm.heap.addObserver(&host->properties);
++    // Registers the thread, which `HostEntryScope` counts on.
++    VMEntryScope entryScope(host->vm, globalObject);
++    return host;
++}
++
++// A `VMEntryScope` for the thread that the host was made on, which is the only one to use
++// the VM. The ordinary scope finds out each time whether its thread is registered.
++class HostEntryScope {
++    WTF_MAKE_NONCOPYABLE(HostEntryScope);
++
++public:
++    ALWAYS_INLINE HostEntryScope(VM& vm, JSGlobalObject* globalObject)
++    {
++        if (!vm.entryScope && !vm.hasAnyEntryScopeServiceRequest()) [[likely]] {
++            // All else that `VMEntryScope::setUpSlow` does, which the constructor then skips.
++            vm.entryScope = std::addressof(m_scope);
++            ++rbunOutermostEntryCount(vm);
++            vm.didEnterFromOutside();
++        }
++        new (std::addressof(m_scope)) VMEntryScope(vm, globalObject);
++    }
++
++    ALWAYS_INLINE ~HostEntryScope() { m_scope.~VMEntryScope(); }
++
++private:
++    union {
++        VMEntryScope m_scope;
++    };
++};
++
++// After script that the host called: do the microtask checkpoint here if no job is
++// waiting for it. Most calls leave none behind, and a checkpoint takes longer than a
++// short function.
++static ALWAYS_INLINE void didRunScript(Host& host)
++{
++    auto* globalObject = host.globalObject;
++    // The script that called the host is still running.
++    if (host.vm.entryScope || Bun__hasJobsForCheckpoint(globalObject) || globalObject->m_moduleGraphs
++        // What `AsyncLocalStorage.enterWith` leaves, which a checkpoint takes back.
++        || !globalObject->m_asyncContextData.get()->getInternalField(0).isUndefined()
++        || Rbun__eventLoopOwesCheckpoint(host.bunVM)) [[unlikely]] {
++        host.needsCheckpoint = true;
++        return;
++    }
++    // The rest of a checkpoint: a `WeakRef` may lose its target from now on, and what
++    // follows is not part of a file that was being loaded.
++    host.vm.finalizeSynchronousJSExecution();
++    // There can only be one once `AsyncLocalStorage` is in use.
++    if (host.vm.isAsyncContextTrackingEnabled()) [[unlikely]]
++        Bun::forgetAsyncContextOfLoadedFile();
++    host.needsCheckpoint = false;
++}
++
 +// ─── Functions ───────────────────────────────────────────────────────────
 +
 +struct CallInfo {
@@ -427,14 +668,105 @@ index 0000000..9f0040b
 +    return JSValue::encode(JSNativeStdFunction::create(vm, globalObject, length, stringFromUTF8(name, nameLength), WTF::move(body), NoIntrinsic, nativeConstructor));
 +}
 +
-+RBUN_EXPORT EncodedJSValue bun_embed_call(JSGlobalObject* globalObject, EncodedJSValue encodedFunction, EncodedJSValue thisValue, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception)
++// A link to the compiled code of `function`, or null if this call has to go without.
++//
++// This is how JavaScriptCore itself calls the reactions of promises. The link moves
++// along when the function is compiled again, and the VM drops it with the code. There
++// are few links in a VM, so only a function that is called again gets one.
++static ALWAYS_INLINE MicrotaskCall* linkedCallFor(Host& host, JSValue function, size_t argumentCount)
 +{
-+    auto& vm = getVM(globalObject);
-+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-+    if (isStopping(vm)) [[unlikely]]
-+        return JSValue::encode(jsUndefined());
++    if (argumentCount > MicrotaskCall::maxCallArguments || host.globalObject->hasDebugger()) [[unlikely]]
++        return nullptr;
++    auto& links = host.vm.syncResumeCallCache();
++    auto* link = links.find(function);
++    if (link && link->canCallWithArgumentCount(1 + argumentCount)) [[likely]]
++        return link;
 +
++    if (!function.isCell() || function.asCell()->type() != JSFunctionType)
++        return nullptr;
++    auto* jsFunction = uncheckedDowncast<JSFunction>(function.asCell());
++    if (jsFunction->isHostFunction())
++        return nullptr;
++    auto* executable = jsFunction->jsExecutable();
++    if (!link && std::exchange(host.lastUnlinked, executable) != executable)
++        return nullptr;
++    // It takes more arguments than there are, which only the ordinary way of calling
++    // makes up for.
++    if (argumentCount < executable->parameterCount())
++        return nullptr;
++
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host.vm);
++    if (!link)
++        link = links.nextEntryToReplace();
++    {
++        DeferTraps deferTraps(host.vm);
++        link->initialize(host.vm, jsFunction);
++    }
++    if (scope.exception()) [[unlikely]] {
++        // The ordinary way meets the same error, and reports it.
++        link->clear();
++        scope.clearException();
++        return nullptr;
++    }
++    return link->canCallWithArgumentCount(1 + argumentCount) ? link : nullptr;
++}
++
++static ALWAYS_INLINE JSValue callLinked(VM& vm, MicrotaskCall& link, JSFunction* function, JSValue thisValue, const EncodedJSValue* arguments, size_t argumentCount)
++{
++    auto argument = [&](size_t index) ALWAYS_INLINE_LAMBDA { return JSValue::decode(arguments[index]); };
++    switch (argumentCount) {
++    case 0:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr);
++    case 1:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0));
++    case 2:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0), argument(1));
++    case 3:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0), argument(1), argument(2));
++    case 4:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0), argument(1), argument(2), argument(3));
++    case 5:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0), argument(1), argument(2), argument(3), argument(4));
++    case 6:
++        return link.tryCallWithArguments(vm, function, thisValue, nullptr, argument(0), argument(1), argument(2), argument(3), argument(4), argument(5));
++    default:
++        RELEASE_ASSERT_NOT_REACHED();
++    }
++}
++
++static EncodedJSValue callUnlinked(Host&, JSValue function, JSValue thisValue, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception);
++
++RBUN_EXPORT EncodedJSValue bun_embed_call(Host* host, EncodedJSValue encodedFunction, EncodedJSValue thisValue, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception)
++{
++    auto& vm = host->vm;
 +    JSValue function = JSValue::decode(encodedFunction);
++    if (isStopping(vm)) [[unlikely]] {
++        host->needsCheckpoint = true;
++        return JSValue::encode(jsUndefined());
++    }
++
++    auto* link = linkedCallFor(*host, function, argumentCount);
++    if (!link || !vm.isSafeToRecurseSoft() || vm.disallowVMEntryCount) [[unlikely]]
++        return callUnlinked(*host, function, JSValue::decode(thisValue), arguments, argumentCount, exception);
++
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    auto* jsFunction = uncheckedDowncast<JSFunction>(function.asCell());
++    JSValue result;
++    {
++        HostEntryScope entryScope(vm, jsFunction->realm());
++        result = callLinked(vm, *link, jsFunction, JSValue::decode(thisValue), arguments, argumentCount);
++        vm.didEnterVM = true;
++    }
++    if (takeException(scope, exception)) [[unlikely]]
++        return {};
++    didRunScript(*host);
++    return JSValue::encode(result);
++}
++
++static NEVER_INLINE EncodedJSValue callUnlinked(Host& host, JSValue function, JSValue thisValue, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception)
++{
++    auto* globalObject = host.globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host.vm);
 +    auto callData = getCallData(function);
 +    if (callData.type == CallData::Type::None) [[unlikely]] {
 +        *exception = JSValue::encode(createNotAFunctionError(globalObject, function));
@@ -442,16 +774,17 @@ index 0000000..9f0040b
 +    }
 +    // The host keeps the arguments rooted, so they are passed where they are.
 +    ArgList argumentList(const_cast<EncodedJSValue*>(arguments), argumentCount);
-+    JSValue result = profiledCall(globalObject, ProfilingReason::API, function, callData, JSValue::decode(thisValue), argumentList);
++    JSValue result = profiledCall(globalObject, ProfilingReason::API, function, callData, thisValue, argumentList);
 +    if (takeException(scope, exception)) [[unlikely]]
 +        return {};
++    didRunScript(host);
 +    return JSValue::encode(result);
 +}
 +
-+RBUN_EXPORT EncodedJSValue bun_embed_construct(JSGlobalObject* globalObject, EncodedJSValue encodedConstructor, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception)
++RBUN_EXPORT EncodedJSValue bun_embed_construct(Host* host, EncodedJSValue encodedConstructor, const EncodedJSValue* arguments, size_t argumentCount, EncodedJSValue* exception)
 +{
-+    auto& vm = getVM(globalObject);
-+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    auto* globalObject = host->globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host->vm);
 +    JSValue constructor = JSValue::decode(encodedConstructor);
 +    auto constructData = JSC::getConstructData(constructor);
 +    if (constructData.type == CallData::Type::None) [[unlikely]] {
@@ -462,13 +795,14 @@ index 0000000..9f0040b
 +    JSObject* result = construct(globalObject, constructor, constructData, argumentList, constructor);
 +    if (takeException(scope, exception)) [[unlikely]]
 +        return {};
++    didRunScript(*host);
 +    return JSValue::encode(result);
 +}
 +
-+RBUN_EXPORT EncodedJSValue bun_embed_evaluate(JSGlobalObject* globalObject, const uint8_t* source, size_t sourceLength, const uint8_t* url, size_t urlLength, EncodedJSValue* exception)
++RBUN_EXPORT EncodedJSValue bun_embed_evaluate(Host* host, const uint8_t* source, size_t sourceLength, const uint8_t* url, size_t urlLength, EncodedJSValue* exception)
 +{
-+    auto& vm = getVM(globalObject);
-+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    auto* globalObject = host->globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host->vm);
 +    URL sourceURL { stringFromUTF8(url, urlLength) };
 +    auto code = makeSource(stringFromUTF8(source, sourceLength), SourceOrigin { sourceURL }, SourceTaintedOrigin::Untainted, sourceURL.string());
 +    NakedPtr<JSC::Exception> thrown;
@@ -480,8 +814,303 @@ index 0000000..9f0040b
 +    }
 +    if (takeException(scope, exception)) [[unlikely]]
 +        return {};
++    didRunScript(*host);
 +    // Empty when the script has no completion value, as with a lone `;`.
 +    return JSValue::encode(result ? result : jsUndefined());
++}
++
++// ─── Modules ─────────────────────────────────────────────────────────────
++
++// What `Bun.plugin` does with an `onResolve` for the names in files and in modules of the
++// host, and with an `onLoad` for the modules of the host.
++RBUN_EXPORT void bun_embed_module_set_hooks(Host* host, EncodedJSValue onResolve, EncodedJSValue onLoad, const uint8_t* namespaceName, size_t namespaceLength)
++{
++    auto& vm = host->vm;
++    auto* resolve = asObject(JSValue::decode(onResolve));
++    auto* load = asObject(JSValue::decode(onLoad));
++    auto* everything = RegExp::create(vm, ".*"_s, {});
++    String ofFiles;
++    String ofHost = stringFromUTF8(namespaceName, namespaceLength);
++    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofFiles);
++    host->globalObject->onResolvePlugins.append(vm, everything, resolve, ofHost);
++    host->globalObject->onLoadPlugins.append(vm, everything, load, ofHost);
++}
++
++using ModuleType = ScriptFetchParameters::Type;
++
++static Identifier moduleKey(VM& vm, const uint8_t* key, size_t length)
++{
++    std::span characters { key, length };
++    if (charactersAreAllASCII(characters))
++        return Identifier::fromString(vm, byteCast<Latin1Character>(characters));
++    return Identifier::fromString(vm, stringFromUTF8(key, length));
++}
++
++// Whether Bun's transpiler may do more with this JavaScript than print it again. It says yes
++// if in doubt. TypeScript and JSX in JavaScript do not have to be found here: they are syntax
++// errors without the transpiler, and a module with one goes to it.
++static bool mayNeedTranspiler(std::span<const uint8_t> text)
++{
++    // Names that Bun gives a meaning, as the scope of a CommonJS module or by replacing
++    // them, wherever they are.
++    static constexpr std::array names { "import"_s, "require"_s, "module"_s, "exports"_s, "process"_s, "__dirname"_s, "__filename"_s, "Bun"_s, "using"_s };
++    // By the first character, whether there is anything to look for, and by the second,
++    // whether it can be one of the names.
++    static constexpr auto characters = [] {
++        std::array<std::array<bool, 256>, 2> tables {};
++        for (auto name : names) {
++            tables[0][static_cast<uint8_t>(name[0])] = true;
++            tables[1][static_cast<uint8_t>(name[1])] = true;
++        }
++        // Decorators and pragmas, such as `// @bun`. Names with escapes in them, and what
++        // is not ASCII, which Bun prints with escapes.
++        tables[0]['@'] = tables[0]['\\'] = true;
++        for (size_t c = 0x80; c < tables[0].size(); ++c)
++            tables[0][c] = true;
++        return tables;
++    }();
++    for (size_t i = 0; i < text.size(); ++i) {
++        uint8_t c = text[i];
++        if (!characters[0][c]) [[likely]]
++            continue;
++        if (c == '@' || c >= 0x80)
++            return true;
++        if (i + 1 == text.size())
++            break;
++        uint8_t next = text[i + 1];
++        if (c == '\\') {
++            if (next == 'u')
++                return true;
++            ++i;
++            continue;
++        }
++        if (!characters[1][next])
++            continue;
++        auto rest = text.subspan(i);
++        for (auto name : names) {
++            if (name[0] == c && name[1] == next && rest.size() >= name.length() && equalSpans(rest.first(name.length()), byteCast<uint8_t>(name.span8())))
++                return true;
++        }
++    }
++    return false;
++}
++
++struct CompiledPlainModule {
++    JSModuleRecord* record;
++    // What `compilePlainModule` has put into JavaScriptCore's cache.
++    SourceCodeKey cacheKey;
++    UnlinkedModuleProgramCodeBlock* cachedCode { nullptr };
++};
++
++// The record of a module that JavaScriptCore can read without the transpiler, and that takes
++// nothing from other modules. Its code is in JavaScriptCore's cache afterwards, where linking
++// the record finds it.
++//
++// Nothing if it is not such a module, or has an error, which Bun then finds as well.
++static std::optional<CompiledPlainModule> compilePlainModule(Host& host, const Identifier& key, const SourceCode& source)
++{
++    auto& vm = host.vm;
++    ParserError error;
++    // Apart from the use of the tree, this is what JavaScriptCore does in
++    // `generateUnlinkedCodeBlockImpl` and `CodeCache::getUnlinkedGlobalCodeBlock`.
++    constexpr auto features = StrictModeLexicallyScopedFeature;
++    constexpr auto scriptMode = JSParserScriptMode::Module;
++    constexpr auto parseMode = SourceParseMode::ModuleEvaluateMode;
++    auto node = parse<ModuleProgramNode>(vm, source, Identifier(), ImplementationVisibility::Public, JSParserBuiltinMode::NotBuiltin, features, scriptMode, parseMode, FunctionMode::None, SuperBinding::NotNeeded, error);
++    if (!node || error.isValid())
++        return std::nullopt;
++
++    // Without an export it may be CommonJS or a script.
++    auto& exports = node->moduleScopeData().exportedBindings();
++    if (exports.isEmpty())
++        return std::nullopt;
++    // `ModuleAnalyzer::analyze` takes a tree that lacks all but the module declarations. So
++    // this goes through the statements itself, to find those that name another module.
++    ModuleAnalyzer analyzer(host.globalObject, host.globalObject->moduleLoader(), key, source, node->features());
++    auto* record = analyzer.moduleRecord();
++    for (auto* statement = node->statements()->firstStatement(); statement; statement = statement->next()) {
++        if (statement->isModuleDeclarationNode() && !static_cast<ModuleDeclarationNode*>(statement)->analyzeModule(analyzer))
++            return std::nullopt;
++    }
++    if (!record->requestedModules().isEmpty() || !record->starExportEntries().isEmpty())
++        return std::nullopt;
++    record->setHasTLA(node->usesAwait());
++    // None of the variables is imported, so what is exported is the module's own.
++    for (auto& [localName, exportNames] : exports) {
++        for (auto& exportName : exportNames)
++            record->addExportEntry(AbstractModuleRecord::ExportEntry::createLocal(Identifier::fromUid(vm, exportName.get()), Identifier::fromUid(vm, localName.get())));
++    }
++
++    auto codeGenerationMode = host.globalObject->defaultCodeGenerationMode();
++    auto& cache = rbunCodeCacheMap(*vm.codeCache());
++    SourceCodeKey cacheKey { source, String(), SourceCodeType::ModuleType, features, scriptMode, DerivedContextType::None, EvalContextType::None, false, codeGenerationMode, std::nullopt };
++    if (cache.findCacheAndUpdateAge<UnlinkedModuleProgramCodeBlock>(vm, cacheKey, CodeCacheMap::FetchFromDisk::No))
++        return CompiledPlainModule { record, {} };
++    ExecutableInfo info { false, PrivateBrandRequirement::None, false, ConstructorKind::None, scriptMode, SuperBinding::NotNeeded, parseMode, DerivedContextType::None, NeedsClassFieldInitializer::No, false, false, EvalContextType::None };
++    auto* code = UnlinkedModuleProgramCodeBlock::create(vm, info, codeGenerationMode);
++    code->recordParse(node->features(), node->lexicallyScopedFeatures(), node->hasCapturedVariables());
++    auto* provider = source.provider();
++    if (!provider->sourceURLDirective().isNull())
++        code->setSourceURLDirective(provider->sourceURLDirective());
++    if (!provider->sourceMappingURLDirective().isNull())
++        code->setSourceMappingURLDirective(provider->sourceMappingURLDirective());
++    code->setLineStarts(provider->lineStartsIfBuilt());
++    error = BytecodeGenerator::generate(vm, node.get(), source, code, codeGenerationMode, nullptr, nullptr, nullptr, OptimizeBytecode::No, nullptr);
++    if (error.isValid())
++        return std::nullopt;
++    cache.addCache(cacheKey, SourceCodeValue(vm, code, cache.age()));
++    return CompiledPlainModule { record, WTF::move(cacheKey), code };
++}
++
++// Import a module whose text is `contents` right away, without the promises that the module
++// loader takes for each step because a module may wait for others.
++//
++// Null if that is not possible, or if the module has to wait. It is then up to the loader,
++// which goes on from where this got to.
++static JSPromise* importPlainModule(Host& host, ModuleRegistryEntry* entry, const Identifier& key, std::span<const uint8_t> contents, JSObject*& moduleNamespace)
++{
++    auto& vm = host.vm;
++    auto* globalObject = host.globalObject;
++    // In a call from script, `import()` evaluates nothing before that script is done. The
++    // others want to know the module from Bun.
++    if (vm.entryScope || Bun__hasJobsForCheckpoint(globalObject) || globalObject->hasDebugger() || vm.controlFlowProfiler() || vm.runsOnlyStaticCode())
++        return nullptr;
++
++    if (key.string().endsWith(".cjs"_s))
++        return nullptr;
++    auto* plain = host.plainModules.find(contents);
++    if (!plain && mayNeedTranspiler(contents))
++        return nullptr;
++    String text = plain ? plain->text : String { byteCast<Latin1Character>(contents) };
++    auto source = makeSource(text, SourceOrigin { URL::fileURLWithFileSystemPath(key.string()) }, SourceTaintedOrigin::Untainted, String { key.string() }, TextPosition(), SourceProviderSourceType::Module);
++
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    auto* loader = globalObject->moduleLoader();
++    JSModuleRecord* record;
++    std::optional<CompiledPlainModule> compiled;
++    if (plain) {
++        record = JSModuleRecord::create(globalObject, vm, globalObject->moduleRecordStructure(), loader, key, source, plain->features);
++        record->reserveCapacity(0, 0, plain->exports.size());
++        record->setHasTLA(plain->hasTopLevelAwait);
++        for (auto& [exportName, localName] : plain->exports)
++            record->addExportEntry(AbstractModuleRecord::ExportEntry::createLocal(exportName, localName));
++    } else {
++        compiled = compilePlainModule(host, key, source);
++        if (!compiled)
++            return nullptr;
++        record = compiled->record;
++        host.plainModules.add(text, *record);
++    }
++    vm.heap.reportExtraMemoryAllocated(record, record->sourceCode().memoryCost());
++    entry->provideModule(vm, record);
++    entry->markLoaded();
++
++    record->link(globalObject, nullptr);
++    // The module has its code now. Most are never evaluated again, and what the cache holds
++    // is marked in each garbage collection. If this one is, `plainModules` knows it, and its
++    // code stays.
++    if (compiled && compiled->cachedCode)
++        rbunCodeCacheMap(*vm.codeCache()).removeIfHolds(compiled->cacheKey, compiled->cachedCode);
++    if (!scope.exception()) [[likely]] {
++        auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
++        auto* evaluated = static_cast<AbstractModuleRecord*>(record)->evaluate(globalObject, -1, promise);
++        if (!scope.exception()) [[likely]] {
++            switch (evaluated->status()) {
++            case JSPromise::Status::Fulfilled:
++                moduleNamespace = record->moduleNamespaceObject(globalObject);
++                if (!scope.exception()) [[likely]] {
++                    promise->resolve(globalObject, vm, moduleNamespace);
++                    if (!scope.exception()) [[likely]]
++                        return promise;
++                }
++                break;
++            case JSPromise::Status::Rejected:
++                // If nobody waits for it, this is the promise that is reported.
++                return evaluated;
++            case JSPromise::Status::Pending:
++                // And here it is that of the loader.
++                evaluated->markAsHandled();
++                break;
++            }
++        }
++    }
++    moduleNamespace = nullptr;
++    scope.clearException();
++    return nullptr;
++}
++
++// `import()` of a module whose source the host has. Returns the promise for the
++// namespace.
++//
++// `key` is what the module loader knows the module by. Unless it has that module
++// already, it gets `contents`, which Bun reads as `loader` says (`BunLoaderType`).
++// Nothing is asked to resolve `key` or to load it, neither a plugin nor the file
++// system.
++//
++// `moduleNamespace` gets the namespace if the module is done already.
++RBUN_EXPORT EncodedJSValue bun_embed_module_import(Host* host, const uint8_t* key, size_t keyLength, const uint8_t* contents, size_t length, uint8_t loader, EncodedJSValue* moduleNamespace, EncodedJSValue* exception)
++{
++    auto& vm = host->vm;
++    auto* globalObject = host->globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    if (isStopping(vm)) [[unlikely]] {
++        host->needsCheckpoint = true;
++        return JSValue::encode(jsUndefined());
++    }
++
++    auto identifier = moduleKey(vm, key, keyLength);
++    auto* entry = globalObject->moduleLoader()->ensureRegistered(globalObject, identifier, ModuleType::JavaScript);
++    if (entry->status() == ModuleRegistryEntry::Status::New && loader == BunLoaderTypeJS) {
++        JSObject* result = nullptr;
++        if (auto* promise = importPlainModule(*host, entry, identifier, { contents, length }, result)) {
++            *moduleNamespace = JSValue::encode(result);
++            didRunScript(*host);
++            return JSValue::encode(promise);
++        }
++    }
++    if (entry->status() == ModuleRegistryEntry::Status::New) {
++        BunString specifier = Bun::toString(identifier.string());
++        JSValue fetched = Bun::fetchESMSourceCodeOfHost(globalObject, jsString(vm, identifier.string()), &specifier, contents, length, loader);
++        if (takeException(scope, exception)) [[unlikely]]
++            return {};
++        // Bun has a CommonJS module wait for others only when a module imports it.
++        auto* promise = uncheckedDowncast<JSPromise>(fetched);
++        if (promise->status() != JSPromise::Status::Fulfilled) {
++            RELEASE_ASSERT(promise->status() == JSPromise::Status::Rejected);
++            host->needsCheckpoint = true;
++            return JSValue::encode(promise);
++        }
++        globalObject->moduleLoader()->provideFetch(globalObject, identifier, ModuleType::JavaScript, promise->result());
++        if (takeException(scope, exception)) [[unlikely]]
++            return {};
++    }
++
++    auto* loaded = globalObject->moduleLoader()->requestImportModuleForKey(globalObject, identifier, Identifier::fromString(vm, "."_s), nullptr, nullptr);
++    if (takeException(scope, exception)) [[unlikely]]
++        return {};
++    // The loader's own promise counts as handled whatever happens. As `import()` in
++    // script does, return another, whose rejection is reported if nothing handles it.
++    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
++    promise->resolve(globalObject, vm, loaded);
++    host->needsCheckpoint = true;
++    return JSValue::encode(promise);
++}
++
++// The namespace of a module, or zero unless it has been evaluated without an error.
++RBUN_EXPORT EncodedJSValue bun_embed_module_namespace(Host* host, const uint8_t* key, size_t keyLength)
++{
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host->vm);
++    auto* entry = host->globalObject->moduleLoader()->registryEntry(moduleKey(host->vm, key, keyLength));
++    auto* record = entry ? dynamicDowncast<CyclicModuleRecord>(entry->record()) : nullptr;
++    if (!record || record->status() != CyclicModuleRecord::Status::Evaluated || record->evaluationError())
++        return {};
++    auto* moduleNamespace = record->getModuleNamespace(host->globalObject);
++    if (scope.exception()) [[unlikely]] {
++        // The host then imports the module, and gets the error from that.
++        scope.clearException();
++        return {};
++    }
++    return JSValue::encode(moduleNamespace);
 +}
 +
 +// ─── Instances ───────────────────────────────────────────────────────────
@@ -624,6 +1253,19 @@ index 0000000..9f0040b
 +    return JSValue::encode(Symbol::createWithDescription(getVM(globalObject), stringFromUTF8(description, length)));
 +}
 +
++// `Symbol[name]`, or empty if `name` is not a well-known symbol.
++RBUN_EXPORT EncodedJSValue bun_embed_symbol_well_known(JSGlobalObject* globalObject, const uint8_t* name, size_t length)
++{
++    auto& vm = getVM(globalObject);
++    std::span characters { byteCast<Latin1Character>(name), length };
++#define RBUN_WELL_KNOWN_SYMBOL(symbol) \
++    if (equal(characters, #symbol##_span8)) \
++        return JSValue::encode(Symbol::create(vm, static_cast<SymbolImpl&>(*vm.propertyNames->symbol##Symbol.impl())));
++    JSC_COMMON_PRIVATE_IDENTIFIERS_EACH_WELL_KNOWN_SYMBOL(RBUN_WELL_KNOWN_SYMBOL)
++#undef RBUN_WELL_KNOWN_SYMBOL
++    return {};
++}
++
 +// `symbol.description`.
 +RBUN_EXPORT EncodedJSValue bun_embed_symbol_description(JSGlobalObject* globalObject, EncodedJSValue symbol)
 +{
@@ -641,12 +1283,17 @@ index 0000000..9f0040b
 +    return std::nullopt;
 +}
 +
-+RBUN_EXPORT EncodedJSValue bun_embed_get(JSGlobalObject* globalObject, EncodedJSValue encodedObject, EncodedJSValue encodedKey, EncodedJSValue* exception)
++// The characters of a key that is an atom, as nearly all are, or otherwise of something
++// that no entry of a `PropertyCache` has.
++static ALWAYS_INLINE const StringImpl* cachedUidOf(JSValue key)
 +{
-+    auto& vm = getVM(globalObject);
-+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-+    JSObject* object = asObject(JSValue::decode(encodedObject));
-+    JSValue key = JSValue::decode(encodedKey);
++    return key.isCell() && key.asCell()->isString() ? asString(key)->tryGetValueImpl() : nullptr;
++}
++
++static NEVER_INLINE EncodedJSValue getUncached(Host& host, JSObject* object, JSValue key, EncodedJSValue* exception)
++{
++    auto* globalObject = host.globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host.vm);
 +    JSValue result;
 +    if (auto index = indexOf(key))
 +        result = object->getIndex(globalObject, *index);
@@ -654,22 +1301,38 @@ index 0000000..9f0040b
 +        auto identifier = key.toPropertyKey(globalObject);
 +        if (takeException(scope, exception)) [[unlikely]]
 +            return {};
-+        result = object->get(globalObject, identifier);
++        PropertySlot slot(object, PropertySlot::InternalMethodType::Get);
++        bool found = object->getPropertySlot(globalObject, identifier, slot);
++        if (takeException(scope, exception)) [[unlikely]]
++            return {};
++        if (!found)
++            return JSValue::encode(jsUndefined());
++        if (slot.isCacheableValue() && slot.slotBase() == object && !identifier.isSymbol())
++            // Not for writing: some objects do more when a plain property of theirs is
++            // written, as a function does for its `prototype`.
++            host.properties.add(object, identifier.impl(), slot.cachedOffset(), false);
++        result = slot.getValue(globalObject, identifier);
 +    }
 +    if (takeException(scope, exception)) [[unlikely]]
 +        return {};
 +    return JSValue::encode(result);
 +}
 +
-+// `object[key] = value` as strict-mode code does it: a write that cannot
-+// happen throws.
-+RBUN_EXPORT void bun_embed_set(JSGlobalObject* globalObject, EncodedJSValue encodedObject, EncodedJSValue encodedKey, EncodedJSValue encodedValue, EncodedJSValue* exception)
++RBUN_EXPORT EncodedJSValue bun_embed_get(Host* host, EncodedJSValue encodedObject, EncodedJSValue encodedKey, EncodedJSValue* exception)
 +{
-+    auto& vm = getVM(globalObject);
-+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 +    JSObject* object = asObject(JSValue::decode(encodedObject));
 +    JSValue key = JSValue::decode(encodedKey);
-+    JSValue value = JSValue::decode(encodedValue);
++    if (auto* uid = cachedUidOf(key)) [[likely]] {
++        if (auto* entry = host->properties.find(object->structureID(), uid)) [[likely]]
++            return JSValue::encode(object->getDirect(entry->offset));
++    }
++    return getUncached(*host, object, key, exception);
++}
++
++static NEVER_INLINE void setUncached(Host& host, JSObject* object, JSValue key, JSValue value, EncodedJSValue* exception)
++{
++    auto* globalObject = host.globalObject;
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(host.vm);
 +    if (auto index = indexOf(key))
 +        object->putByIndexInline(globalObject, *index, value, true);
 +    else {
@@ -678,8 +1341,28 @@ index 0000000..9f0040b
 +            return;
 +        PutPropertySlot slot(object, true);
 +        object->methodTable()->put(object, globalObject, identifier, value, slot);
++        if (!scope.exception() && slot.isCacheablePut() && slot.type() == PutPropertySlot::ExistingProperty && slot.base() == object && !identifier.isSymbol())
++            host.properties.add(object, identifier.impl(), slot.cachedOffset(), true);
 +    }
 +    takeException(scope, exception);
++}
++
++// `object[key] = value` as strict-mode code does it: a write that cannot
++// happen throws.
++RBUN_EXPORT void bun_embed_set(Host* host, EncodedJSValue encodedObject, EncodedJSValue encodedKey, EncodedJSValue encodedValue, EncodedJSValue* exception)
++{
++    JSObject* object = asObject(JSValue::decode(encodedObject));
++    JSValue key = JSValue::decode(encodedKey);
++    JSValue value = JSValue::decode(encodedValue);
++    if (auto* uid = cachedUidOf(key)) [[likely]] {
++        if (auto* entry = host->properties.find(object->structureID(), uid); entry && entry->isWritable) [[likely]] {
++            // Compiled code may count on the value until now.
++            object->structure()->didReplaceProperty(entry->offset);
++            object->putDirectOffset(host->vm, entry->offset, value);
++            return;
++        }
++    }
++    setUncached(*host, object, key, value, exception);
 +}
 +
 +enum PropertyFlags : unsigned {
@@ -975,6 +1658,18 @@ index 0000000..9f0040b
 +    return JSValue::encode(text.isNull() ? jsUndefined() : JSValue(jsString(vm, text)));
 +}
 +
++// `JSON.stringify`, whatever script has put in its place.
++RBUN_EXPORT EncodedJSValue bun_embed_json_stringify_function(JSGlobalObject* globalObject, EncodedJSValue* exception)
++{
++    auto& vm = getVM(globalObject);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    auto* json = JSONObject::create(vm, globalObject, JSONObject::createStructure(vm, globalObject, globalObject->objectPrototype()));
++    JSValue result = json->get(globalObject, Identifier::fromString(vm, "stringify"_s));
++    if (takeException(scope, exception)) [[unlikely]]
++        return {};
++    return JSValue::encode(result);
++}
++
 +// ─── Promises ────────────────────────────────────────────────────────────
 +
 +// A pending promise, settled with `bun_embed_promise_settle`. Cheaper than
@@ -1215,10 +1910,10 @@ index 0000000..f02edb5
 +}
 diff --git a/src/runtime/embed.rs b/src/runtime/embed.rs
 new file mode 100644
-index 0000000..9b185f4
+index 0000000..619a3bf
 --- /dev/null
 +++ b/src/runtime/embed.rs
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,716 @@
 +//! `bun_embed_*`: the C ABI that rbun uses to host Bun's VM inside another
 +//! process. The Rust side of it is `crates/rbun/src/ffi.rs`.
 +//!
@@ -1250,7 +1945,7 @@ index 0000000..9b185f4
 +
 +/// Increase it with every incompatible change to a `bun_embed_*` function or
 +/// struct, together with `ABI_VERSION` in `crates/rbun/src/ffi.rs`.
-+const ABI_VERSION: u32 = 2;
++const ABI_VERSION: u32 = 3;
 +
 +static PROCESS_INIT: Once = Once::new();
 +static PROCESS_TEST_MODE: OnceLock<bool> = OnceLock::new();
@@ -1704,6 +2399,19 @@ index 0000000..9b185f4
 +pub(crate) unsafe extern "C" fn bun_embed_vm_drain_microtasks(vm: *mut c_void) {
 +    // SAFETY: the caller's contract.
 +    unsafe { vm_ref(vm) }.drain_microtasks();
++}
++
++/// Whether a microtask checkpoint has anything to do besides running microtasks. For
++/// `RbunEmbed.cpp`, which knows of those.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn Rbun__eventLoopOwesCheckpoint(vm: *mut c_void) -> bool {
++    // SAFETY: `RbunEmbed.cpp` has it from the global object of the VM.
++    let vm = unsafe { vm_ref(vm) };
++    let event_loop = vm.event_loop();
++    event_loop.deferred_tasks.may_have_unrun_tasks()
++        || vm.deferred_task_called_js.get()
++        || vm.has_pending_test_step.get()
++        || event_loop.uws_loop().has_quic()
 +}
 +
 +/// Whether a timer, a socket or a task will still need the loop, or a turn of it has
