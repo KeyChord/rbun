@@ -457,6 +457,7 @@ on how much of the library was in memory already.
 - `.github/workflows/benchmark.yaml` — runs the benchmarks, on request.
 - `.github/workflows/build-bun-embed.yaml` — builds `libbun_embed.dylib` on
   macOS runners when Bun or the patches change, publishes it to the
-  `bun-embed-<sha>-abi<version>` release, and runs all tests.
+  `bun-embed-<sha>-abi<version>` release, and runs all tests. It runs by hand and
+  before a version is published, never on a push to `main`.
 - `.github/workflows/publish.yaml` — publishes the crates and the npm package
   when a version tag is pushed.

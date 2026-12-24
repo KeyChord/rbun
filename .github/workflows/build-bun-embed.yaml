@@ -10,7 +10,8 @@ name: build-bun-embed
 # and the tag does not, that no longer matches, and the dylib is replaced. When
 # it matches, the job only tests the crate with the published dylib.
 #
-# `publish.yaml` also runs this, before it publishes a version.
+# `publish.yaml` runs this before it publishes a version. Otherwise it runs by hand:
+# pushes to main never run a heavy build.
 
 on:
   workflow_call:
@@ -24,19 +25,6 @@ on:
         description: Put what was built in the release. Without it, the run keeps it as an artifact.
         type: boolean
         default: true
-  push:
-    branches:
-      - main
-    paths:
-      - Cargo.*
-      - crates/**
-      - compat/**
-      - npm/rbun/package.json
-      - README.md
-      - packages/com/github/oven-sh/bun/**
-      - packages/dev/improve/rbun/configs/patching/**
-      - packages/dev/improve/rbun/configs/bun/build/**
-      - .github/workflows/build-bun-embed.yaml
 
 # One at a time for all branches and tags: when a commit and its version tag are pushed
 # together, the second run finds the library that the first one built.
