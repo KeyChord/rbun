@@ -13,3 +13,8 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = 0
+
+# Release builds strip debug info by default, and a stripped proc-macro dylib can end up with a
+# misaligned string table. macOS 27's loader refuses those, and rustc then reports "can't find crate".
+[profile.release.build-override]
+strip = false
