@@ -11,7 +11,7 @@ name: build-bun-embed
 # it matches, the job only tests the crate with the published dylib.
 #
 # `publish.yaml` runs this before it publishes a version. Otherwise it runs by hand:
-# pushes to main never run a heavy build.
+# pushes to trunk never run a heavy build.
 
 on:
   workflow_call:

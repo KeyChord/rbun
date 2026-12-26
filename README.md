@@ -206,10 +206,10 @@ updates. See the [patching README](packages/dev/improve/rbun/configs/patching/RE
 
 Set the new version in `crates/rbun/Cargo.toml` (twice: `rbun-macros` has the same
 one), `crates/rbun-macros/Cargo.toml`, `npm/rbun/package.json` and the READMEs, run
-`cargo check` to update `Cargo.lock`, and push that to `main` with a tag:
+`cargo check` to update `Cargo.lock`, and push that to `trunk` with a tag:
 
 ```sh
-git tag v0.6.0 && git push origin main v0.6.0
+git tag v0.6.0 && git push origin trunk v0.6.0
 ```
 
 The [`publish`](.github/workflows/publish.yaml) workflow then runs all tests, publishes
@@ -458,6 +458,6 @@ on how much of the library was in memory already.
 - `.github/workflows/build-bun-embed.yaml` — builds `libbun_embed.dylib` on
   macOS runners when Bun or the patches change, publishes it to the
   `bun-embed-<sha>-abi<version>` release, and runs all tests. It runs by hand and
-  before a version is published, never on a push to `main`.
+  before a version is published, never on a push to `trunk`.
 - `.github/workflows/publish.yaml` — publishes the crates and the npm package
   when a version tag is pushed.

@@ -33,12 +33,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check that the tag is on main, and that every package has its version
+      - name: Check that the tag is on trunk, and that every package has its version
         id: version
         run: |
           set -euo pipefail
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
-            || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/trunk \
+            || { echo "::error::$GITHUB_REF_NAME is not on trunk"; exit 1; }
           version="${GITHUB_REF_NAME#v}"
           crates="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"')"
           npm="$(jq -r '"\(.name) \(.version)"' npm/rbun/package.json)"
