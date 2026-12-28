@@ -9,7 +9,7 @@ await testCi({
   suites: {
     rust: {
       runner: "macos-15",
-      minutes: 8,
+      minutes: 5,
       description: "cargo test --workspace, with the published library",
     },
     patches: {
