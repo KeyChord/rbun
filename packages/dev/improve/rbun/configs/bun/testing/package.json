@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "_run-upstream-bun-tests": "./_run-upstream-bun-tests.ts",
-    "_summarize-benchmarks": "./_summarize-benchmarks.ts"
+    "_summarize-benchmarks": "./_summarize-benchmarks.ts",
+    "_test-ci": "./_test-ci.ts"
   },
   "dependencies": {
     "citty": "^0.2.2"

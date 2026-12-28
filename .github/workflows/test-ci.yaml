@@ -1,0 +1,123 @@
+name: test-ci
+run-name: test-ci ${{ inputs.id }}
+
+# Runs tests of a checkout on Leon's Mac, when the Mac is overloaded. Only
+# `bun packages/dev/improve/rbun/configs/bun/testing/_test-ci.ts` starts this, after Leon has
+# approved that run: see "Running tests on GitHub" in the README.
+#
+# It is always started as it is on trunk, with the commit to test as an input. So it works for
+# checkouts that are older than this file, and its caches serve all later runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: The approval ID, by which the command finds this run
+        required: true
+      ref:
+        description: The commit to test
+        required: true
+      suites:
+        description: JSON array with the jobs to run
+        required: true
+      tests:
+        description: Paths of integration tests or names of tests, one per line. Empty runs all.
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NO_COLOR: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    if: contains(fromJSON(inputs.suites), 'rust')
+    # Free for public repositories only; the command refuses to start it for a private one.
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      # The tests read the pinned Bun's source.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      # As in build-bun-embed.yaml, which publishes the library and the digest of its inputs.
+      - name: Get the published library, if it was built from the same inputs
+        id: bun
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bun=packages/com/github/oven-sh/bun/src
+          configs=packages/dev/improve/rbun/configs
+          inputs="$(git rev-parse "HEAD:$bun" "HEAD:$configs/patching/bun.gen.patch" \
+            "HEAD:$configs/bun/build/build-bun.ts" | shasum -a 256 | cut -d' ' -f1)"
+          tag="$(jq -er .rbun.releaseTag npm/rbun/package.json)"
+          asset=libbun_embed-aarch64-apple-darwin.dylib
+          dir="$RUNNER_TEMP/published"
+          gh release download "$tag" --dir "$dir" --pattern "$asset*" \
+            || { echo "::error::there is no published library $tag; build-bun-embed makes one"; exit 1; }
+          [ "$(cat "$dir/$asset.inputs")" = "$inputs" ] \
+            || { echo "::error::this code changes how Bun is built, so the published library does not fit; build-bun-embed builds and tests it"; exit 1; }
+          (cd "$dir" && shasum -a 256 -c "$asset.sha256" && mv "$asset" libbun_embed.dylib)
+          echo "RBUN_BUN_LIB_DIR=$dir" >> "$GITHUB_ENV"
+          echo "version=$(jq -r .version "$bun/package.json")" >> "$GITHUB_OUTPUT"
+
+      # What the tests compare the embedded Bun with.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun.outputs.version }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          targets=()
+          names=()
+          while IFS= read -r test; do
+            case "$test" in
+              "") ;;
+              *.rs) targets+=(--test "$(basename "$test" .rs)") ;;
+              *) names+=("$test") ;;
+            esac
+          done <<< "$TESTS"
+          RBUN_REFERENCE_BUN="$(command -v bun)" cargo test --workspace --no-fail-fast \
+            ${targets[@]+"${targets[@]}"} -- ${names[@]+"${names[@]}"} 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      # A filter that matches nothing must not look like a pass.
+      - name: Check that a test ran
+        run: |
+          passed="$(sed -nE 's/^test result: .* ([0-9]+) passed.*/\1/p' "$RUNNER_TEMP/test.log" | awk '{ n += $1 } END { print n + 0 }')"
+          echo "$passed tests passed"
+          [ "$passed" -gt 0 ] || { echo "::error::no test ran"; exit 1; }
+
+  patches:
+    if: contains(fromJSON(inputs.suites), 'patches')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Test the patches
+        run: bun run _vendor test
