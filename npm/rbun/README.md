@@ -8,7 +8,7 @@ The `rbun` crate downloads this library itself. Use the package where a build sh
 not download anything, or where npm should pin the library:
 
 ```sh
-npm install @keychord/rbun@0.5.1
+npm install @keychord/rbun@0.6.0
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 cargo build
 ```
@@ -16,7 +16,7 @@ cargo build
 Alternatively, install the same tarball directly from the GitHub release:
 
 ```sh
-npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi4/keychord-rbun-0.5.1.tgz
+npm install https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi4/keychord-rbun-0.6.0.tgz
 ```
 
 Add the Rust `rbun` crate separately from a checkout of the repository. See the

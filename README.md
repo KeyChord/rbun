@@ -42,7 +42,7 @@ rbun is the JavaScript runtime embedded in
 
 ```toml
 [dependencies]
-rbun = "0.5.1"
+rbun = "0.6.0"
 ```
 
 Three features are on by default. `download` lets the build script
@@ -74,7 +74,7 @@ name it `libbun_embed.dylib` and set `RBUN_BUN_LIB_DIR` to its directory. To mak
 a build never downloads it, turn the feature off:
 
 ```toml
-rbun = { version = "…", default-features = false, features = ["macro", "tokio"] }
+rbun = { version = "0.6.0", default-features = false, features = ["macro", "tokio"] }
 ```
 
 The crate and
@@ -85,7 +85,7 @@ You can also install the prebuilt library through the
 [`@keychord/rbun`](https://www.npmjs.com/package/@keychord/rbun) npm package:
 
 ```sh
-npm install @keychord/rbun@0.5.1
+npm install @keychord/rbun@0.6.0
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 ```
 
@@ -258,7 +258,7 @@ one), `crates/rbun-macros/Cargo.toml`, `npm/rbun/package.json` and the READMEs, 
 `cargo check` to update `Cargo.lock`, and push that to `trunk` with a tag:
 
 ```sh
-git tag v0.6.0 && git push origin trunk v0.6.0
+git tag v0.7.0 && git push origin trunk v0.7.0
 ```
 
 The [`publish`](.github/workflows/publish.yaml) workflow then runs all tests, publishes
