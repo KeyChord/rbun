@@ -5,26 +5,16 @@ The pinned engine is **Bun 1.5.0** (`9749a871ac9f4fec0bc51eea60116890314e5e37`).
 
 ```toml
 [dependencies]
-rbun = "0.5.0"
+rbun = "0.5.1"
 ```
 
-rbun requires `libbun_embed.dylib` at build time and runtime. Prebuilt libraries
-support Apple Silicon and Intel on macOS 13 or newer.
+rbun requires `libbun_embed.dylib` at build time and runtime. Its build script downloads
+the prebuilt library (125 MB, from the release `bun-embed-9749a871ac9f-abi4`) into Cargo's
+target directory and checks its SHA-256. It supports Apple Silicon and Intel on macOS 13 or
+newer.
 
-Download the prebuilt library and its checksum:
-
-```sh
-mkdir -p .rbun
-cd .rbun
-base=https://github.com/KeyChord/rbun/releases/download/bun-embed-9749a871ac9f-abi4
-curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib"
-curl -fLO "$base/libbun_embed-aarch64-apple-darwin.dylib.sha256"
-shasum -a 256 -c libbun_embed-aarch64-apple-darwin.dylib.sha256
-mv libbun_embed-aarch64-apple-darwin.dylib libbun_embed.dylib
-cd ..
-export RBUN_BUN_LIB_DIR="$PWD/.rbun"
-cargo build
-```
+To build without a network, or with a library of your own, set `RBUN_BUN_LIB_DIR` to the
+directory that `libbun_embed.dylib` is in. Nothing is downloaded then.
 
 The final executable also needs an rpath to the library. Add this to your
 application's `build.rs`:

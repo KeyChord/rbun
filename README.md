@@ -42,7 +42,7 @@ rbun is the JavaScript runtime embedded in
 
 ```toml
 [dependencies]
-rbun = "0.5.0"
+rbun = "0.5.1"
 ```
 
 Two features are on by default. `macro` provides `#[rbun::class]`,
@@ -53,32 +53,30 @@ For local development, clone this repository and use
 `rbun = { path = "../rbun/crates/rbun" }` instead, as Chord does. The Bun
 submodule is only needed to build Bun itself.
 
-### Get `libbun_embed.dylib`
+### Where `libbun_embed.dylib` comes from
 
-rbun's build script links `libbun_embed.dylib` from `RBUN_BUN_LIB_DIR` or, when
-that is unset, from the checkout's
-`packages/com/github/oven-sh/bun/dist/build/release/` (where a
-[local build](#building-libbun_embeddylib) puts it). If the file is missing,
-the build fails and prints the commands that download it, which are these:
+rbun's build script links the first of these that there is:
 
-```sh
-release="bun-embed-9749a871ac9f-abi4" # rbun 0.5.0 / Bun 1.5.0
-dir="$HOME/.cache/rbun/$release"
-mkdir -p "$dir"
-curl -fL -o "$dir/libbun_embed.dylib" \
-  "https://github.com/KeyChord/rbun/releases/download/$release/libbun_embed-aarch64-apple-darwin.dylib"
-export RBUN_BUN_LIB_DIR="$dir"
-```
+1. The one in `RBUN_BUN_LIB_DIR`. If that is set and the library is not there, the build
+   fails.
+2. In a checkout of rbun, the one in `packages/com/github/oven-sh/bun/dist/build/release/`,
+   where a [local build](#building-libbun_embeddylib) puts it.
+3. The prebuilt one of the release `bun-embed-9749a871ac9f-abi4`. The build script downloads
+   it (125 MB) into Cargo's target directory with `curl`, and refuses it unless it has the
+   SHA-256 that is written in the crate.
 
-On an Intel Mac it is `libbun_embed-x86_64-apple-darwin.dylib`. The crate and the
-library have to match: `Runtime::new` returns an error that says so if the library
-was made for another version of rbun.
+So there is nothing to set up. The download happens once for each profile and target
+directory, and again after `cargo clean`. To build without a network, download the library
+from the [release](https://github.com/KeyChord/rbun/releases/tag/bun-embed-9749a871ac9f-abi4),
+name it `libbun_embed.dylib` and set `RBUN_BUN_LIB_DIR` to its directory. The crate and
+the library have to match: `Runtime::new` returns an error that says so if the library was
+made for another version of rbun.
 
 You can also install the prebuilt library through the
 [`@keychord/rbun`](https://www.npmjs.com/package/@keychord/rbun) npm package:
 
 ```sh
-npm install @keychord/rbun@0.5.0
+npm install @keychord/rbun@0.5.1
 export RBUN_BUN_LIB_DIR="$(node -p 'require("@keychord/rbun").libDir')"
 ```
 
@@ -229,8 +227,9 @@ bun run _build-bun && cargo test
 `cargo test` also checks that this README, the npm package and `build.rs` name the
 new version. When a function of the C ABI changes, increase `ABI_VERSION` in
 `embed.rs` and in `crates/rbun/src/ffi.rs`, so that an older library is refused, and
-in `releaseTag` in `npm/rbun/package.json`, so that the new library does not take the
-place of the one that published versions of rbun download.
+in `releaseTag` in `npm/rbun/package.json`. Do the same for any other change to the library
+once a version of rbun is published with it: that version only accepts the library it was
+published with, so `build-bun-embed` refuses to replace it.
 
 If an upstream change moved one of the patch anchors the codemod fails loudly
 (`JSSG patch anchor drifted`); fix
@@ -239,6 +238,11 @@ then regenerate. Commit the changed submodule gitlink along with the patch
 updates. See the [patching README](packages/dev/improve/rbun/configs/patching/README.md).
 
 ### Publishing a version
+
+If the library has changed, build it first: run the
+[`build-bun-embed`](.github/workflows/build-bun-embed.yaml) workflow by hand, and put the
+checksums from the `.sha256` files of its release in `crates/rbun/build.rs`. `publish` stops
+at once if they differ.
 
 Set the new version in `crates/rbun/Cargo.toml` (twice: `rbun-macros` has the same
 one), `crates/rbun-macros/Cargo.toml`, `npm/rbun/package.json` and the READMEs, run

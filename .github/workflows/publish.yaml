@@ -48,7 +48,20 @@ jobs:
           done <<< "$crates"$'\n'"$npm"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  # Runs all tests, and builds and publishes the library first if it has changed.
+      # The build script of the crate downloads the library, and accepts no other.
+      - name: Check that build.rs has the checksums of the published library
+        run: |
+          set -euo pipefail
+          tag="$(jq -er .rbun.releaseTag npm/rbun/package.json)"
+          for arch in aarch64 x86_64; do
+            file="libbun_embed-$arch-apple-darwin.dylib.sha256"
+            sum="$(curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file" | cut -d' ' -f1)" \
+              || { echo "::error::$tag has no $file: run build-bun-embed first"; exit 1; }
+            grep -qF "\"$arch\" => \"$sum\"" crates/rbun/build.rs \
+              || { echo "::error::build.rs does not have the checksum of $arch, $sum"; exit 1; }
+          done
+
+  # Runs all tests with the published library.
   library:
     needs: check
     permissions:
@@ -80,6 +93,9 @@ jobs:
           RBUN_BUN_LIB_DIR="$(cd "$consumer" && node -p 'require("@keychord/rbun").libDir')"
           export RBUN_BUN_LIB_DIR
           cargo package --workspace --locked
+
+      - name: Build them again, with the library that they download themselves
+        run: cargo package --workspace --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

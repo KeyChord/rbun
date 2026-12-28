@@ -7,8 +7,9 @@ name: build-bun-embed
 # The release tag, `releaseTag` in `npm/rbun/package.json`, names the Bun commit and the
 # version of the C ABI: `bun-embed-<bun-sha>-abi<version>`.
 # Next to each dylib is a digest of what it was built from. If the patches change
-# and the tag does not, that no longer matches, and the dylib is replaced. When
-# it matches, the job only tests the crate with the published dylib.
+# and the tag does not, that no longer matches, and the dylib is replaced, unless a
+# published version of rbun has its checksum: then the job fails. When it matches, the
+# job only tests the crate with the published dylib.
 #
 # `publish.yaml` runs this before it publishes a version. Otherwise it runs by hand:
 # pushes to trunk never run a heavy build.
@@ -75,6 +76,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.bun.outputs.tag }}
           ASSET: ${{ steps.bun.outputs.asset }}
+          # Only a run by hand has the input at all.
+          PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         run: |
           set -euo pipefail
           published="$RUNNER_TEMP/published"
@@ -88,6 +91,15 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "not published yet, or built from other inputs"
+            # `publish.yaml` attaches the crates that have the library's checksum in them.
+            if [ "$PUBLISH" = "true" ]; then
+              if crates="$(gh release view "$TAG" --json assets --jq '.assets[].name | select(test("^rbun-[0-9].*[.]crate$"))' 2> "$RUNNER_TEMP/view.log")"; then
+                [ -z "$crates" ] \
+                  || { echo "::error::$TAG has the library of published versions (${crates//$'\n'/, }), which accept no other. Increase ABI_VERSION; see 'Upgrading Bun' in the README"; exit 1; }
+              else
+                grep -q "release not found" "$RUNNER_TEMP/view.log" || { cat "$RUNNER_TEMP/view.log"; exit 1; }
+              fi
+            fi
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
