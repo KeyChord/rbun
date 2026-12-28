@@ -2,7 +2,7 @@
 //!
 //! 1. the one in `RBUN_BUN_LIB_DIR`, which has to be there if that is set,
 //! 2. in a checkout of rbun, the one that `_build-bun` made,
-//! 3. the prebuilt one for this version, downloaded into `OUT_DIR`.
+//! 3. with the `download` feature, the prebuilt one for this version, downloaded into `OUT_DIR`.
 //!
 //! `DEP_BUN_EMBED_LIB_DIR` tells the build script of the final binary where that is,
 //! so that it can add an rpath.
@@ -51,6 +51,14 @@ fn main() {
                     "rbun has no prebuilt {LIBRARY} for iOS. Build it in a checkout of rbun, which takes a while:\n\n\
                      \x20 bun install && bun run _vendor generate && bun run _build-bun --ios\n\n\
                      and set RBUN_BUN_LIB_DIR to the directory that it is in.\n"
+                );
+            }
+            if !cfg!(feature = "download") {
+                panic!(
+                    "rbun needs {LIBRARY}, and its `download` feature is off.\n\
+                     Set RBUN_BUN_LIB_DIR to the directory that the library is in, or turn the feature on.\n\
+                     The prebuilt library for this version is in this release:\n\n\
+                     \x20 https://github.com/KeyChord/rbun/releases/tag/{RELEASE}\n"
                 );
             }
             prebuilt()

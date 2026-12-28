@@ -13,7 +13,9 @@ default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin"]
 
 [features]
-default = ["macro", "tokio"]
+default = ["macro", "tokio", "download"]
+# Lets the build script download the prebuilt `libbun_embed.dylib` when it finds no other.
+download = []
 macro = ["dep:rbun-macros"]
 # Lets host futures use tokio channels and sockets while Bun's event loop is busy;
 # see `async_rt`.

@@ -14,7 +14,8 @@ target directory and checks its SHA-256. It supports Apple Silicon and Intel on 
 newer.
 
 To build without a network, or with a library of your own, set `RBUN_BUN_LIB_DIR` to the
-directory that `libbun_embed.dylib` is in. Nothing is downloaded then.
+directory that `libbun_embed.dylib` is in. Nothing is downloaded then. To rule the download
+out, turn off the default `download` feature: without the variable, the build then fails.
 
 The final executable also needs an rpath to the library. Add this to your
 application's `build.rs`:

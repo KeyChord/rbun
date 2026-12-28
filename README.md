@@ -45,7 +45,8 @@ rbun is the JavaScript runtime embedded in
 rbun = "0.5.1"
 ```
 
-Two features are on by default. `macro` provides `#[rbun::class]`,
+Three features are on by default. `download` lets the build script
+[download the prebuilt library](#where-libbun_embeddylib-comes-from). `macro` provides `#[rbun::class]`,
 `#[rbun::methods]` and the derive macros. `tokio` shares the thread fairly between
 Bun's event loop and tokio's.
 
@@ -61,14 +62,22 @@ rbun's build script links the first of these that there is:
    fails.
 2. In a checkout of rbun, the one in `packages/com/github/oven-sh/bun/dist/build/release/`,
    where a [local build](#building-libbun_embeddylib) puts it.
-3. The prebuilt one of the release `bun-embed-9749a871ac9f-abi4`. The build script downloads
+3. With the `download` feature, which is on by default, the prebuilt one of the release
+   `bun-embed-9749a871ac9f-abi4`. The build script downloads
    it (125 MB) into Cargo's target directory with `curl`, and refuses it unless it has the
    SHA-256 that is written in the crate.
 
 So there is nothing to set up. The download happens once for each profile and target
 directory, and again after `cargo clean`. To build without a network, download the library
 from the [release](https://github.com/KeyChord/rbun/releases/tag/bun-embed-9749a871ac9f-abi4),
-name it `libbun_embed.dylib` and set `RBUN_BUN_LIB_DIR` to its directory. The crate and
+name it `libbun_embed.dylib` and set `RBUN_BUN_LIB_DIR` to its directory. To make sure that
+a build never downloads it, turn the feature off:
+
+```toml
+rbun = { version = "…", default-features = false, features = ["macro", "tokio"] }
+```
+
+The crate and
 the library have to match: `Runtime::new` returns an error that says so if the library was
 made for another version of rbun.
 
